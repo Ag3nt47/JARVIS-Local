@@ -2,8 +2,9 @@
 
 ## Integration status
 
-This change supplies whole-model chat routing and a loopback llama.cpp
-chat adapter. Application configuration and service wiring remain unfinished.
+This change supplies whole-model chat routing, a loopback llama.cpp
+chat adapter and a signed federation chat client. Application configuration
+and service wiring remain unfinished.
 
 The router selects a configured chat target. Explicit fallback occurs only
 on typed transport failures before a stream fragment is delivered.
@@ -17,7 +18,35 @@ The existing Ollama embedding path is unchanged.
 Implementation:
 - `src/jarvis/os_shell/inference_router.py`
 - `src/jarvis/providers/llama_cpp.py`
+- `src/jarvis/providers/federated.py`
 - `src/jarvis/chat.py`
+
+## Signed peer client
+
+The federation client sends signed `compute.chat` requests to an explicitly
+configured peer origin. The owner supplies the signing key, certificate trust
+and a live authorization callback binding that peer to the origin. Authorization
+is checked during each request and before returning a reply.
+
+HTTPS verifies the server certificate and hostname. Literal loopback HTTP
+requires explicit opt-in. Redirects and environment proxies are disabled.
+Serialized envelope headers are limited to 8,192 UTF-8 bytes and decoded
+response bodies to 1 MiB.
+
+Only connection-establishment failures permit configured fallback.
+Authentication failures, revocation, HTTP rejections, malformed replies and
+ambiguous dispatched requests propagate as errors. Returned request identity
+and model must match exactly; model aliases require future explicit support.
+
+The capability supports text messages without tools. Its streaming interface
+returns one buffered terminal fragment carrying the reply and `buffered: true`.
+The server currently clips returned text to `max_tokens * 8` characters; it
+does not forward `max_tokens` or `temperature` as generation controls.
+
+Tests cover signatures through the real FastAPI endpoint in process, buffered
+content through the router, scope denial, revocation, response limits,
+cancellation and fallback boundaries. Network transport, deployed enrollment
+and cross-computer operation still require live verification.
 
 ## Verified Windows baseline
 
@@ -59,7 +88,7 @@ capture the layer-allocation evidence in this trial.
 
 Consilium task 52 remains in progress. It still requires:
 - Application configuration and service integration, coordinated with task 47.
-- A live authenticated peer adapter and whole-model routing verification.
+- Live authenticated peer transport and configured whole-model routing verification.
 - End-to-end chat through a llama.cpp backend using both enrolled computers,
   with remote layer allocation and RPC execution evidence from both sides.
 - Failure, cancellation and cleanup checks for the integrated deployment.
