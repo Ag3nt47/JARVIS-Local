@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "data_root": "../data/os_shell",
+  "supervisor": {
+    "heartbeat_seconds": 2,
+    "heartbeat_timeout_seconds": 8,
+    "restart_window_seconds": 60,
+    "max_restarts": 3,
+    "shutdown_timeout_seconds": 5
+  },
+  "monitors": {
+    "primary_display_id": null,
+    "route_existing_windows": false,
+    "hide_primary_taskbar": false,
+    "excluded_processes": [
+      "explorer.exe",
+      "jarvis.exe"
+    ]
+  },
+  "workers": []
+}
