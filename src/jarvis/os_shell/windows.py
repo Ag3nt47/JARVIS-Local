@@ -12,7 +12,6 @@ from ctypes import wintypes
 
 from .monitors import DisplayInfo, Rect, WindowInfo
 
-
 SW_HIDE = 0
 SW_SHOW = 5
 SWP_NOACTIVATE = 0x0010

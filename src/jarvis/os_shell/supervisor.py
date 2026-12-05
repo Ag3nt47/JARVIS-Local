@@ -42,7 +42,7 @@ class _WorkerState:
 
 
 def _launch(command: Sequence[str]) -> ProcessHandle:
-    return subprocess.Popen(  # noqa: S603 - command comes from strict local configuration
+    return subprocess.Popen(
         list(command),
         shell=False,
         stdin=subprocess.DEVNULL,
@@ -86,9 +86,9 @@ class Supervisor:
     def _event(self, name: str, **details: object) -> None:
         try:
             self._event_sink(name, details)
-        except Exception:
+        except Exception:  # noqa: BLE001 - an audit callback cannot own supervisor lifetime
             # Observability must never lose ownership of a launched process.
-            pass
+            return
 
     def start(self) -> None:
         if self._stopped:
@@ -99,7 +99,7 @@ class Supervisor:
                     state.process = self._launcher(state.spec.command)
                     state.started_at = self._clock()
                     self._event("worker.started", worker=state.spec.name)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate an injected launcher failure
                     state.process = None
                     state.started_at = None
                     self._event(
@@ -137,7 +137,7 @@ class Supervisor:
             if state.process is not None:
                 try:
                     self._stop_process(state.process)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate a process-handle failure
                     state.disabled_reason = "stop_failed"
                     self._event(
                         "worker.disabled",
@@ -158,7 +158,7 @@ class Supervisor:
         if state.process is not None:
             try:
                 self._stop_process(state.process)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate a process-handle failure
                 # Keep the handle for a shutdown retry, but contain this worker so
                 # one broken process cannot interrupt supervision of the others.
                 state.disabled_reason = "stop_failed"
@@ -176,7 +176,7 @@ class Supervisor:
             state.process = self._launcher(state.spec.command)
             state.started_at = now
             self._event("worker.restarted", worker=state.spec.name, reason=reason)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate an injected launcher failure
             self._event(
                 "worker.restart_failed",
                 worker=state.spec.name,
@@ -223,13 +223,13 @@ class Supervisor:
                         self._stop_process(state.process)
                         state.process = None
                         state.started_at = None
-                    except Exception as exc:  # cleanup must continue for the taskbar and other UI
+                    except Exception as exc:  # noqa: BLE001 - cleanup must continue
                         errors.append(exc)
         finally:
             for restore in reversed(self._cleanup):
                 try:
                     restore()
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - run every registered cleanup callback
                     errors.append(exc)
             self._stopped = True
             self._event("supervisor.stopped", cleanup_errors=len(errors))

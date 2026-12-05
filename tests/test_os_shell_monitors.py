@@ -24,7 +24,7 @@ def _window(
     process_id: int = 500,
     process_name: str = "editor.exe",
     class_name: str = "EditorWindow",
-    rect: Rect = Rect(100, 100, 1000, 800),
+    rect: Rect | None = None,
 ) -> WindowInfo:
     return WindowInfo(
         handle=handle,
@@ -32,7 +32,7 @@ def _window(
         process_name=process_name,
         title="Editor",
         class_name=class_name,
-        rect=rect,
+        rect=rect if rect is not None else Rect(100, 100, 1000, 800),
     )
 
 
