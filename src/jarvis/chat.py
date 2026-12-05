@@ -359,10 +359,13 @@ class ChatService:
                                 {"turn_id": turn_id, "session_id": turn["session_id"]}
                             )
                         return result
-                conversation.append(
-                    {
-                        "role": "tool",
-                        "content": json.dumps(outcome, ensure_ascii=False, default=str),
-                    }
-                )
+                tool_result = {
+                    "role": "tool",
+                    "tool_name": name,
+                    "content": json.dumps(outcome, ensure_ascii=False, default=str),
+                }
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id.strip():
+                    tool_result["tool_call_id"] = call_id
+                conversation.append(tool_result)
         raise ToolError("The model exceeded the maximum number of tool rounds")
