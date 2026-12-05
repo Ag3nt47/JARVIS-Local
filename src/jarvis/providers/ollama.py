@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import httpx
@@ -11,6 +11,10 @@ import httpx
 
 class OllamaError(RuntimeError):
     """A normalized Ollama availability or response error."""
+
+
+class OllamaUnavailable(OllamaError):
+    """A network failure or timeout eligible for configured route fallback."""
 
 
 class OllamaProvider:
@@ -44,11 +48,15 @@ class OllamaProvider:
             response.raise_for_status()
             payload = response.json()
         except httpx.ConnectError as exc:
-            raise OllamaError(
+            raise OllamaUnavailable(
                 f"Ollama is unavailable at {self.base_url}. Start Ollama and try again."
             ) from exc
         except httpx.TimeoutException as exc:
-            raise OllamaError("Ollama did not respond before the configured timeout") from exc
+            raise OllamaUnavailable("Ollama did not respond before the configured timeout") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise OllamaUnavailable("Ollama connection was interrupted") from exc
+        except httpx.RequestError as exc:
+            raise OllamaError("Ollama request failed") from exc
         except httpx.HTTPStatusError as exc:
             try:
                 detail = exc.response.json().get("error", exc.response.text)
@@ -104,6 +112,8 @@ class OllamaProvider:
             body["tools"] = list(tools)
         try:
             payload = await self._request("POST", "/api/chat", json=body)
+        except OllamaUnavailable:
+            raise
         except OllamaError as exc:
             lowered = str(exc).lower()
             if tools and any(
@@ -124,7 +134,7 @@ class OllamaProvider:
         messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield validated fragments and require an explicit completion packet."""
         body = {
             "model": model or self.chat_model,
@@ -172,13 +182,15 @@ class OllamaProvider:
             # Release the response before callers receive the terminal fragment.
             yield terminal
         except httpx.ConnectError as exc:
-            raise OllamaError(
+            raise OllamaUnavailable(
                 f"Ollama is unavailable at {self.base_url}. Start Ollama and try again."
             ) from exc
         except httpx.TimeoutException as exc:
-            raise OllamaError("Ollama streaming response timed out") from exc
+            raise OllamaUnavailable("Ollama streaming response timed out") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise OllamaUnavailable("Ollama streaming connection was interrupted") from exc
         except httpx.RequestError as exc:
-            raise OllamaError("Ollama streaming connection was interrupted") from exc
+            raise OllamaError("Ollama streaming request failed") from exc
         except (httpx.HTTPStatusError, json.JSONDecodeError) as exc:
             raise OllamaError("Ollama streaming response was invalid") from exc
 
