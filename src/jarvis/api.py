@@ -8,7 +8,7 @@ import logging
 import sys
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
 
@@ -31,6 +31,7 @@ from .angerona_control import (
 from .audit import AuditLog
 from .builtin_memory import DEFERRED_UPGRADES_MEMORY
 from .chat import ChatService
+from .chat_stream_cleanup import ChatStreamBusy, ChatStreamCleanup, ChatStreamLease
 from .communications import (
     DELIVERY_PROVIDERS,
     CommunicationRateLimitError,
@@ -444,38 +445,20 @@ def _close_logging(logger: logging.Logger, handlers: list[logging.Handler]) -> N
 
 
 _CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS = 1.0
-_CHAT_STREAM_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
-
-
-def _consume_chat_stream_cleanup(task: asyncio.Task[None]) -> None:
-    _CHAT_STREAM_CLEANUP_TASKS.discard(task)
-    if not task.cancelled():
-        task.exception()
+_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 
 
 async def _close_chat_stream(
     upstream: AsyncGenerator[dict[str, Any], None],
     pending: asyncio.Task[dict[str, Any]] | None,
+    lease: ChatStreamLease,
 ) -> None:
-    async def finish() -> None:
-        if pending is not None:
-            pending.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await pending
-        # Wait for anext to finish before closing the same generator.
-        await upstream.aclose()
-
-    cleanup = asyncio.create_task(finish())
-    _CHAT_STREAM_CLEANUP_TASKS.add(cleanup)
-    cleanup.add_done_callback(_consume_chat_stream_cleanup)
-
-    # wait_for would wait indefinitely for cancellation-resistant cleanup.
-    # Keep deferred cleanup tracked, with its exception retrieved on completion.
     with anyio.CancelScope(shield=True):
-        ready, _ = await asyncio.wait({cleanup}, timeout=_CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS)
-    if not ready:
-        raise TimeoutError("Provider stream cleanup exceeded its deadline")
-    cleanup.result()
+        finished = await lease.close(
+            upstream, pending, timeout=_CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS
+        )
+        if not finished:
+            raise TimeoutError("Chat stream cleanup timed out")
 
 
 class _ChatStreamingResponse(StreamingResponse):
@@ -486,20 +469,28 @@ class _ChatStreamingResponse(StreamingResponse):
         content: AsyncGenerator[str, None],
         *,
         on_close: Callable[[], None],
+        lease: ChatStreamLease,
         headers: dict[str, str],
     ) -> None:
         super().__init__(content, media_type="application/x-ndjson", headers=headers)
         self._chat_content = content
         self._chat_on_close = on_close
+        self._chat_lease = lease
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
+            self._chat_lease.bind_response()
             await super().__call__(scope, receive, send)
         finally:
-            # Record disconnects before waiting for provider cleanup.
-            self._chat_on_close()
-            with anyio.CancelScope(shield=True):
-                await self._chat_content.aclose()
+            try:
+                # Record disconnects before waiting for provider cleanup.
+                self._chat_on_close()
+            finally:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await self._chat_content.aclose()
+                finally:
+                    self._chat_lease.response_finished()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -507,9 +498,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     runtime_settings = settings or load_settings()
     app_logger = _new_app_logger()
     services = Services(runtime_settings, app_logger)
+    chat_stream_cleanup = ChatStreamCleanup()
+    chat_stream_database_open = True
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        nonlocal chat_stream_database_open
         handlers: list[logging.Handler] = []
         started = False
         try:
@@ -522,6 +516,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             started = True
             yield
         finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await chat_stream_cleanup.shutdown(
+                        timeout=_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS
+                    )
+            finally:
+                chat_stream_database_open = False
             await services.system_health.stop()
             await services.scheduler.stop()
             if started:
@@ -539,6 +540,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.services = services
+    app.state.chat_stream_cleanup = chat_stream_cleanup
     app.state.settings = runtime_settings
     app.state.logger = app_logger
     security_monitor = SecurityMonitor(runtime_settings, services.audit)
@@ -843,105 +845,131 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=409,
                 detail="Streaming tool execution is not enabled; use /api/chat for guarded actions",
             )
-        conversation = [
-            {"role": "system", "content": services.skills.system_prompt(body.skill_id)},
-            *[message.model_dump() for message in body.messages],
-        ]
-        turn = services.orchestration.begin(
-            body.skill_id, session_id=body.session_id, channel=body.channel
-        )
-        services.orchestration.transition(turn["id"], "thinking")
-
-        def cancel_unfinished_stream() -> None:
-            current = services.orchestration.get(turn["id"], include_events=False)
-            if current is not None and current["state"] not in TERMINAL_STATES:
-                services.orchestration.transition(
-                    turn["id"], "cancelled", event_type="turn.stream_disconnected"
-                )
-
-        def encode(fragment: dict[str, Any]) -> str:
-            return (
-                json.dumps({**fragment, "turn_id": turn["id"], "session_id": turn["session_id"]})
-                + "\n"
+        try:
+            lease = chat_stream_cleanup.reserve()
+        except ChatStreamBusy as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "1"},
+            ) from exc
+        try:
+            conversation = [
+                {"role": "system", "content": services.skills.system_prompt(body.skill_id)},
+                *[message.model_dump() for message in body.messages],
+            ]
+            turn = services.orchestration.begin(
+                body.skill_id, session_id=body.session_id, channel=body.channel
             )
+            services.orchestration.transition(turn["id"], "thinking")
 
-        async def fragments() -> AsyncGenerator[str, None]:
-            collected: list[str] = []
-            terminal: dict[str, Any] | None = None
-            try:
+            def _stream_checkpoint() -> None:
+                if not chat_stream_database_open:
+                    raise asyncio.CancelledError
                 services.orchestration.checkpoint(turn["id"])
-                upstream = services.provider.stream_chat(conversation, model=body.model)
-                pending: asyncio.Task[dict[str, Any]] | None = None
-                try:
-                    while True:
-                        services.orchestration.checkpoint(turn["id"])
-                        pending = asyncio.create_task(anext(upstream))
-                        while True:
-                            ready, _ = await asyncio.wait({pending}, timeout=0.25)
-                            services.orchestration.checkpoint(turn["id"])
-                            if ready:
-                                break
-                        try:
-                            fragment = pending.result()
-                        except StopAsyncIteration:
-                            break
-                        finally:
-                            pending = None
 
-                        if terminal is not None:
-                            raise ValueError("Provider returned data after completion")
-                        collected.append(fragment["content"])
-                        if fragment.get("done"):
-                            terminal = fragment
-                        else:
-                            yield encode(fragment)
-                except (asyncio.CancelledError, GeneratorExit):
-                    cancel_unfinished_stream()
-                    raise
-                finally:
-                    try:
-                        await _close_chat_stream(upstream, pending)
-                    except Exception:
-                        current = services.orchestration.get(turn["id"], include_events=False)
-                        if current is None or current["state"] != "cancelled":
-                            raise
+            def cancel_unfinished_stream() -> None:
+                if not chat_stream_database_open:
+                    return
+                current = services.orchestration.get(turn["id"], include_events=False)
+                if current is not None and current["state"] not in TERMINAL_STATES:
+                    services.orchestration.transition(
+                        turn["id"], "cancelled", event_type="turn.stream_disconnected"
+                    )
 
-                services.orchestration.checkpoint(turn["id"])
-                if terminal is None:
-                    raise ValueError("Provider stream ended before completion")
-                terminal_event = encode(terminal)
-                result = {"message": "".join(collected), "streamed": True}
-                services.orchestration.transition(
-                    turn["id"], "speaking", event_type="turn.response_ready"
+            def encode(fragment: dict[str, Any]) -> str:
+                return (
+                    json.dumps(
+                        {**fragment, "turn_id": turn["id"], "session_id": turn["session_id"]}
+                    )
+                    + "\n"
                 )
-                services.orchestration.transition(turn["id"], "completed", result=result)
-                yield terminal_event
-            except TurnCancelled:
-                yield encode({"cancelled": True, "done": True})
-            except Exception as exc:  # noqa: BLE001 - emit a safe terminal event
-                # A cancellation requested during cleanup takes precedence over its error.
+
+            async def fragments() -> AsyncGenerator[str, None]:
+                collected: list[str] = []
+                terminal: dict[str, Any] | None = None
                 try:
-                    services.orchestration.checkpoint(turn["id"])
+                    _stream_checkpoint()
+                    upstream = services.provider.stream_chat(conversation, model=body.model)
+                    pending: asyncio.Task[dict[str, Any]] | None = None
+                    try:
+                        while True:
+                            _stream_checkpoint()
+                            pending = asyncio.create_task(anext(upstream))
+                            while True:
+                                ready, _ = await asyncio.wait({pending}, timeout=0.25)
+                                _stream_checkpoint()
+                                if ready:
+                                    break
+                            try:
+                                fragment = pending.result()
+                            except StopAsyncIteration:
+                                break
+                            finally:
+                                pending = None
+
+                            if terminal is not None:
+                                raise ValueError("Provider returned data after completion")
+                            collected.append(fragment["content"])
+                            if fragment.get("done"):
+                                terminal = fragment
+                            else:
+                                yield encode(fragment)
+                    except (asyncio.CancelledError, GeneratorExit):
+                        cancel_unfinished_stream()
+                        raise
+                    finally:
+                        try:
+                            await _close_chat_stream(upstream, pending, lease)
+                        except Exception:
+                            if not chat_stream_database_open:
+                                raise asyncio.CancelledError
+                            current = services.orchestration.get(turn["id"], include_events=False)
+                            if current is None or current["state"] != "cancelled":
+                                raise
+
+                    _stream_checkpoint()
+                    if terminal is None:
+                        raise ValueError("Provider stream ended before completion")
+                    terminal_event = encode(terminal)
+                    result = {"message": "".join(collected), "streamed": True}
+                    services.orchestration.transition(
+                        turn["id"], "speaking", event_type="turn.response_ready"
+                    )
+                    services.orchestration.transition(turn["id"], "completed", result=result)
+                    yield terminal_event
                 except TurnCancelled:
                     yield encode({"cancelled": True, "done": True})
-                else:
-                    current = services.orchestration.get(turn["id"], include_events=False)
-                    if current is not None and current["state"] == "cancelled":
+                except Exception as exc:  # noqa: BLE001 - emit a safe terminal event
+                    if not chat_stream_database_open:
+                        raise asyncio.CancelledError
+                    # A cancellation requested during cleanup takes precedence over its error.
+                    try:
+                        _stream_checkpoint()
+                    except TurnCancelled:
                         yield encode({"cancelled": True, "done": True})
                     else:
-                        if current is not None and current["state"] not in TERMINAL_STATES:
-                            services.orchestration.transition(
-                                turn["id"], "failed", error_code=type(exc).__name__
-                            )
-                        yield encode({"error": "stream_failed", "done": True})
-            finally:
-                cancel_unfinished_stream()
+                        current = services.orchestration.get(turn["id"], include_events=False)
+                        if current is not None and current["state"] == "cancelled":
+                            yield encode({"cancelled": True, "done": True})
+                        else:
+                            if current is not None and current["state"] not in TERMINAL_STATES:
+                                services.orchestration.transition(
+                                    turn["id"], "failed", error_code=type(exc).__name__
+                                )
+                            yield encode({"error": "stream_failed", "done": True})
+                finally:
+                    cancel_unfinished_stream()
 
-        return _ChatStreamingResponse(
-            fragments(),
-            on_close=cancel_unfinished_stream,
-            headers={"X-JARVIS-Turn-ID": turn["id"], "X-JARVIS-Session-ID": turn["session_id"]},
-        )
+            return _ChatStreamingResponse(
+                fragments(),
+                on_close=cancel_unfinished_stream,
+                headers={"X-JARVIS-Turn-ID": turn["id"], "X-JARVIS-Session-ID": turn["session_id"]},
+                lease=lease,
+            )
+        except BaseException:
+            lease.response_finished()
+            raise
 
     @app.get("/api/skills")
     async def skills() -> dict[str, Any]:

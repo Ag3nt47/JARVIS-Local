@@ -8,7 +8,7 @@ from contextlib import suppress
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import ClientDisconnect
 
 import jarvis.api as api_module
@@ -28,6 +28,7 @@ async def streaming_app(settings: Settings) -> AsyncIterator[FastAPI]:
     try:
         yield app
     finally:
+        await app.state.chat_stream_cleanup.shutdown()
         await services.communications.close()
         await services.provider.close()
         services.federation.close()
@@ -285,7 +286,7 @@ async def test_send_failure_closes_response_and_cancels_turn(
         assert not started.is_set()
 
 
-async def release_deferred_cleanup(serving, release=None):
+async def release_deferred_cleanup(serving, owner, release=None):
     if release is not None:
         release.set()
     if not serving.done():
@@ -295,12 +296,13 @@ async def release_deferred_cleanup(serving, release=None):
     with suppress(asyncio.CancelledError, Exception):
         serving.result()
 
-    cleanup_tasks = set(api_module._CHAT_STREAM_CLEANUP_TASKS)
+    cleanup_tasks = set(owner.tasks)
     if cleanup_tasks:
         _, pending = await asyncio.wait(cleanup_tasks, timeout=3)
         assert not pending
     await asyncio.sleep(0)
-    assert not api_module._CHAT_STREAM_CLEANUP_TASKS
+    assert not owner.tasks
+    assert owner.reserved == 0
 
 
 @pytest.mark.asyncio
@@ -356,9 +358,9 @@ async def test_cancellation_resistant_generation_has_bounded_response_cleanup(
             assert frames[-1]["cancelled"] is True
 
         assert not closed.is_set()
-        assert api_module._CHAT_STREAM_CLEANUP_TASKS
+        assert streaming_app.state.chat_stream_cleanup.tasks
     finally:
-        await release_deferred_cleanup(serving, release)
+        await release_deferred_cleanup(serving, streaming_app.state.chat_stream_cleanup, release)
 
     assert closed.is_set()
     assert services.orchestration.get(turn_id)["state"] == "cancelled"
@@ -420,9 +422,9 @@ async def test_stalled_provider_close_has_bounded_response_cleanup(
             assert services.orchestration.get(turn_id)["state"] == "failed"
 
         assert not closed.is_set()
-        assert api_module._CHAT_STREAM_CLEANUP_TASKS
+        assert streaming_app.state.chat_stream_cleanup.tasks
     finally:
-        await release_deferred_cleanup(serving, release)
+        await release_deferred_cleanup(serving, streaming_app.state.chat_stream_cleanup, release)
 
     assert closed.is_set()
 
@@ -491,4 +493,187 @@ async def test_cleanup_error_preserves_cancellation_and_hides_provider_details(
         assert closing.is_set()
         assert "private-cleanup-detail" not in json.dumps(frames)
     finally:
-        await release_deferred_cleanup(serving)
+        await release_deferred_cleanup(serving, streaming_app.state.chat_stream_cleanup)
+
+
+async def _capacity_test_response(app):
+    endpoint = next(
+        route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/chat/stream"
+    )
+    return await endpoint(ChatRequest(**CHAT_BODY))
+
+
+@pytest.mark.asyncio
+async def test_application_stream_capacity_rejects_before_creating_turn(streaming_app, monkeypatch):
+    owner = streaming_app.state.chat_stream_cleanup
+    monkeypatch.setattr(owner, "_capacity", 1)
+    lease = owner.reserve()
+
+    def unexpected_begin(*args, **kwargs):
+        pytest.fail("Rejected streams must not create a turn")
+
+    monkeypatch.setattr(streaming_app.state.services.orchestration, "begin", unexpected_begin)
+    try:
+        with pytest.raises(HTTPException) as caught:
+            await _capacity_test_response(streaming_app)
+        assert caught.value.status_code == 503
+        assert caught.value.headers == {"Retry-After": "1"}
+        assert owner.reserved == 1
+    finally:
+        lease.response_finished()
+    assert owner.reserved == 0
+
+
+@pytest.mark.asyncio
+async def test_application_stream_setup_failure_releases_capacity(streaming_app, monkeypatch):
+    def fail_prompt(*args, **kwargs):
+        raise ValueError("invalid skill")
+
+    monkeypatch.setattr(streaming_app.state.services.skills, "system_prompt", fail_prompt)
+    with pytest.raises(ValueError, match="invalid skill"):
+        await _capacity_test_response(streaming_app)
+    assert streaming_app.state.chat_stream_cleanup.reserved == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cooperative", "provider_cleanup", "response_send"])
+async def test_real_lifespan_owns_streams_across_database_shutdown(settings, monkeypatch, mode):
+    app = create_app(settings)
+    services = app.state.services
+    owner = app.state.chat_stream_cleanup
+    release = asyncio.Event()
+    generating = asyncio.Event()
+    sending = asyncio.Event()
+    upstream_closed = asyncio.Event()
+    cleanup_cancelled = asyncio.Event()
+    send_cancelled = asyncio.Event()
+    post_close_calls = []
+    snapshot = {}
+    database_closed = False
+    serving = None
+    turn_id = None
+
+    monkeypatch.setattr(api_module, "_CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(api_module, "_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS", 0.25)
+
+    # Exercise the real lifespan without starting unrelated periodic jobs.
+    async def idle_stop():
+        pass
+
+    for component in (services.scheduler, services.system_health):
+        monkeypatch.setattr(component, "start", lambda: None)
+        monkeypatch.setattr(component, "stop", idle_stop)
+
+    def guard_operation(name, operation):
+        def guarded(*args, **kwargs):
+            if database_closed:
+                post_close_calls.append(name)
+                raise AssertionError(f"Orchestration used after database close: {name}")
+            return operation(*args, **kwargs)
+
+        return guarded
+
+    for operation_name in dir(type(services.orchestration)):
+        if operation_name.startswith("_"):
+            continue
+        operation = getattr(services.orchestration, operation_name)
+        if callable(operation):
+            monkeypatch.setattr(
+                services.orchestration,
+                operation_name,
+                guard_operation(operation_name, operation),
+            )
+
+    original_database_close = services.database.close
+
+    def close_database():
+        nonlocal database_closed
+        snapshot.update(
+            response_done=serving is not None and serving.done(),
+            upstream_closed=upstream_closed.is_set(),
+            pending_cleanup=bool(owner.tasks),
+            reserved=owner.reserved,
+            turn_state=(
+                services.orchestration.get(turn_id)["state"] if turn_id is not None else None
+            ),
+        )
+        database_closed = True
+        original_database_close()
+
+    monkeypatch.setattr(services.database, "close", close_database)
+
+    class Upstream:
+        def __init__(self):
+            self.sent = False
+
+        async def __anext__(self):
+            if not self.sent:
+                self.sent = True
+                return {"model": "test-chat", "content": "partial", "done": False}
+            generating.set()
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            if mode == "provider_cleanup":
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cleanup_cancelled.set()
+            upstream_closed.set()
+
+    monkeypatch.setattr(services.provider, "stream_chat", lambda *args, **kwargs: Upstream())
+
+    async def send(message):
+        if mode == "response_send" and message["type"] == "http.response.body":
+            sending.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    send_cancelled.set()
+            raise OSError("client disconnected after application shutdown")
+
+    try:
+        async with asyncio.timeout(5):
+            async with app.router.lifespan_context(app):
+                response = await make_response(app)
+                turn_id = response.headers["X-JARVIS-Turn-ID"]
+                serving = asyncio.create_task(response(scope(), no_disconnect, send))
+                ready = sending if mode == "response_send" else generating
+                await asyncio.wait_for(ready.wait(), timeout=3)
+                assert not serving.done()
+                assert owner.reserved == 1
+
+        assert database_closed
+        with pytest.raises(api_module.ChatStreamBusy):
+            owner.reserve()
+
+        if mode == "cooperative":
+            assert snapshot["response_done"]
+            assert snapshot["upstream_closed"]
+            assert not snapshot["pending_cleanup"]
+            assert snapshot["reserved"] == 0
+            assert snapshot["turn_state"] == "cancelled"
+        elif mode == "provider_cleanup":
+            assert snapshot["response_done"]
+            assert not snapshot["upstream_closed"]
+            assert snapshot["pending_cleanup"]
+            assert snapshot["reserved"] == 1
+            assert cleanup_cancelled.is_set()
+        else:
+            assert not snapshot["response_done"]
+            assert not snapshot["upstream_closed"]
+            assert snapshot["reserved"] == 1
+            assert send_cancelled.is_set()
+    finally:
+        # Resume stubborn work only after the real lifespan has exited.
+        release.set()
+        if serving is not None:
+            await release_deferred_cleanup(serving, owner, release)
+
+    assert upstream_closed.is_set()
+    assert not owner.tasks
+    assert owner.reserved == 0
+    assert post_close_calls == []
