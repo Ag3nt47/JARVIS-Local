@@ -511,3 +511,69 @@ async def test_same_function_results_preserve_explicit_call_ids(reverse_results)
         result["tool_call_id"] for result in results
     ]
     assert messages == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 204, 302, 401, 500, 503])
+async def test_health_accepts_only_200_without_reading_body(status):
+    class ProbeBody(httpx.AsyncByteStream):
+        def __init__(self):
+            self.reads = 0
+            self.closed = False
+
+        async def __aiter__(self):
+            self.reads += 1
+            yield b"readiness does not depend on this body"
+
+        async def aclose(self):
+            self.closed = True
+
+    body = ProbeBody()
+    requests = []
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/health"
+        requests.append(request)
+        return httpx.Response(
+            status,
+            headers={"location": "http://127.0.0.1:9999/unexpected"},
+            stream=body,
+        )
+
+    provider = LlamaCppProvider("http://127.0.0.1:8080", MODEL)
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=provider.base_url,
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+        trust_env=False,
+    )
+    try:
+        assert await provider.health() is (status == 200)
+        assert len(requests) == 1
+        assert body.reads == 0
+        assert body.closed
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError]
+)
+async def test_health_transport_failure_is_not_ready(failure):
+    def handler(request):
+        raise failure("probe unavailable", request=request)
+
+    provider = LlamaCppProvider("http://127.0.0.1:8080", MODEL)
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=provider.base_url,
+        transport=httpx.MockTransport(handler),
+        trust_env=False,
+    )
+    try:
+        assert await provider.health() is False
+    finally:
+        await provider.close()

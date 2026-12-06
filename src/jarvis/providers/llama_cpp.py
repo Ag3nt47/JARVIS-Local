@@ -267,6 +267,16 @@ class LlamaCppProvider:
             follow_redirects=False,
         )
 
+    async def health(self) -> bool:
+        """Probe readiness without reading a body or following redirects."""
+        try:
+            async with self._client.stream(
+                "GET", "/health", timeout=5.0, follow_redirects=False
+            ) as response:
+                return response.status_code == 200
+        except httpx.HTTPError:
+            return False
+
     async def close(self) -> None:
         await self._client.aclose()
 

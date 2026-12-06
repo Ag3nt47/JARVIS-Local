@@ -30,6 +30,7 @@ async def streaming_app(settings: Settings) -> AsyncIterator[FastAPI]:
     finally:
         await app.state.chat_stream_cleanup.shutdown()
         await services.communications.close()
+        await services.inference.close()
         await services.provider.close()
         services.federation.close()
         services.database.close()

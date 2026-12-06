@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
@@ -58,6 +58,7 @@ from .federation_service import (
     FederationService,
 )
 from .orchestration import TERMINAL_STATES, OrchestrationService, TurnCancelled
+from .os_shell.inference_runtime import ChatInferenceRuntime
 from .phone_voice import (
     PhoneVoiceError,
     PhoneVoiceService,
@@ -405,9 +406,10 @@ class Services:
             self.angerona_control,
             self.angerona_tactics,
         )
+        self.inference = ChatInferenceRuntime(settings, self.provider)
         self.chat = ChatService(
             settings,
-            self.provider,
+            self.inference.router,
             self.skills,
             self.tools,
             self.audit,
@@ -446,6 +448,8 @@ def _close_logging(logger: logging.Logger, handlers: list[logging.Handler]) -> N
 
 _CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS = 1.0
 _CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+_SHUTDOWN_CANCEL_GRACE_SECONDS = 0.1
 
 
 async def _close_chat_stream(
@@ -506,6 +510,86 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         nonlocal chat_stream_database_open
         handlers: list[logging.Handler] = []
         started = False
+        _shutdown_error: BaseException | None = None
+
+        async def _shutdown_step(close: Callable[[], Awaitable[None]], *, timeout: float) -> None:
+            nonlocal _shutdown_error
+
+            async def run_close() -> BaseException | None:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await close()
+                except BaseException as exc:  # noqa: BLE001
+                    # Keep failures inside the child until its owner retrieves them.
+                    return exc
+                return None
+
+            def consume_result(done: asyncio.Task[BaseException | None]) -> None:
+                if not done.cancelled():
+                    done.exception()
+
+            with anyio.CancelScope(shield=True):
+                loop = asyncio.get_running_loop()
+                task = asyncio.create_task(run_close())
+
+                async def wait_until(deadline: float) -> bool:
+                    nonlocal _shutdown_error
+                    while not task.done():
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            return False
+                        try:
+                            # Parent cancellation does not cancel the cleanup task.
+                            await asyncio.wait({task}, timeout=remaining)
+                        except asyncio.CancelledError as exc:
+                            if _shutdown_error is None:
+                                _shutdown_error = exc
+                    return True
+
+                if await wait_until(loop.time() + max(0.0, timeout)):
+                    failure = task.result()
+                    if failure is not None:
+                        raise failure
+                    return
+
+                failure = TimeoutError("Service cleanup deadline exceeded")
+                if _shutdown_error is None:
+                    _shutdown_error = failure
+                task.cancel()
+                await wait_until(loop.time() + _SHUTDOWN_CANCEL_GRACE_SECONDS)
+                if task.done():
+                    consume_result(task)
+                else:
+                    task.add_done_callback(consume_result)
+                raise failure
+
+        async def _shutdown_streams() -> None:
+            nonlocal _shutdown_error
+
+            async def run_shutdown() -> BaseException | None:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await chat_stream_cleanup.shutdown(
+                            timeout=_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    return exc
+                return None
+
+            with anyio.CancelScope(shield=True):
+                task = asyncio.create_task(run_shutdown())
+                # The coordinator owns its deadline. Drain it completely before
+                # disabling database callbacks or closing the database.
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError as exc:
+                        if _shutdown_error is None:
+                            _shutdown_error = exc
+                failure = task.result()
+                if failure is not None:
+                    raise failure
+
         try:
             handlers = _configure_logging(runtime_settings, app_logger)
             services.audit.append(
@@ -515,23 +599,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             services.system_health.start()
             started = True
             yield
+        except BaseException as exc:  # noqa: BLE001
+            # Preserve the lifespan failure through cleanup.
+            _shutdown_error = exc
         finally:
+            # Attempt every cleanup, retaining cancellation and other failures.
+            # Re-raise the first failure after the remaining steps are attempted.
             try:
-                with anyio.CancelScope(shield=True):
-                    await chat_stream_cleanup.shutdown(
-                        timeout=_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS
-                    )
-            finally:
-                chat_stream_database_open = False
-            await services.system_health.stop()
-            await services.scheduler.stop()
-            if started:
-                services.audit.append("system", "server.stopped", "server", {})
-            await services.communications.close()
-            await services.provider.close()
-            services.federation.close()
-            services.database.close()
-            _close_logging(app_logger, handlers)
+                try:
+                    await _shutdown_streams()
+                finally:
+                    chat_stream_database_open = False
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.system_health.stop,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.scheduler.stop,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                if started:
+                    services.audit.append("system", "server.stopped", "server", {})
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.communications.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.inference.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.provider.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                services.federation.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                services.database.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                _close_logging(app_logger, handlers)
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            if _shutdown_error is not None:
+                raise _shutdown_error
 
     app = FastAPI(
         title="JARVIS Local API",
@@ -661,9 +805,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         ollama_ready = await services.provider.health()
+        chat_ready = await services.inference.health(ollama_ready=ollama_ready)
         return {
-            "status": "healthy" if ollama_ready else "degraded",
+            "status": "healthy" if ollama_ready and chat_ready else "degraded",
             "local_only": True,
+            "chat": {
+                "backend": runtime_settings.inference_backend,
+                "model": runtime_settings.chat_model,
+                "ready": chat_ready,
+            },
             "ollama": {
                 "ready": ollama_ready,
                 "base_url": runtime_settings.ollama_base_url,
@@ -680,8 +830,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def models() -> dict[str, Any]:
         return {
             "models": await services.provider.list_models(),
+            "models_provider": "ollama",
             "defaults": {
-                "chat": runtime_settings.ollama_chat_model,
+                "chat": runtime_settings.chat_model,
                 "embedding": runtime_settings.ollama_embed_model,
             },
         }
@@ -890,7 +1041,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 terminal: dict[str, Any] | None = None
                 try:
                     _stream_checkpoint()
-                    upstream = services.provider.stream_chat(conversation, model=body.model)
+                    upstream = services.inference.router.stream_chat(
+                        conversation,
+                        model=body.model,
+                        close_before_terminal=False,
+                    )
                     pending: asyncio.Task[dict[str, Any]] | None = None
                     try:
                         while True:
@@ -913,6 +1068,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             collected.append(fragment["content"])
                             if fragment.get("done"):
                                 terminal = fragment
+                                break
                             else:
                                 yield encode(fragment)
                     except (asyncio.CancelledError, GeneratorExit):

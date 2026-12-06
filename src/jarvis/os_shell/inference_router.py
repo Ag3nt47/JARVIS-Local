@@ -187,7 +187,13 @@ class InferenceRouter:
         *,
         model: str | None = None,
         route: InferenceRoute | None = None,
+        close_before_terminal: bool = True,
     ):
+        """Close upstream before terminal delivery by default.
+
+        With close_before_terminal=False, the consumer must close this
+        iterator and handle cleanup errors before publishing success.
+        """
         selected, candidates = self._resolve(model, route)
         last_error: OllamaUnavailable | None = None
         for target, provider in candidates:
@@ -227,11 +233,22 @@ class InferenceRouter:
                     )
                     if packet["done"]:
                         terminal = fragment
+                        if not close_before_terminal:
+                            yield terminal
+                            return
                         break
                     emitted = True
                     yield fragment
             finally:
-                await _close_stream(stream, sys.exception())
+                active_error = sys.exception()
+                if (
+                    not close_before_terminal
+                    and terminal is not None
+                    and isinstance(active_error, GeneratorExit)
+                ):
+                    # Normal terminal closure must expose cleanup failures.
+                    active_error = None
+                await _close_stream(stream, active_error)
 
             if unavailable is not None:
                 last_error = unavailable

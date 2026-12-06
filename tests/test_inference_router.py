@@ -485,3 +485,63 @@ async def test_cleanup_cancellation_is_never_suppressed(partial):
         assert local.calls == []
     finally:
         await iterator.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_error", [False, True])
+async def test_deferred_terminal_cleanup_remains_owned_and_reports_errors(late_error):
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_error = RuntimeError("provider cleanup probe")
+
+    class Upstream:
+        def __init__(self):
+            self.reads = 0
+            self.closed = False
+
+        async def __anext__(self):
+            self.reads += 1
+            if self.reads != 1:
+                raise AssertionError("Unexpected read after terminal")
+            return {"content": "last", "done": True}
+
+        async def aclose(self):
+            closing.set()
+            await release.wait()
+            self.closed = True
+            if late_error:
+                raise cleanup_error
+
+    upstream = Upstream()
+    local = Provider("local", stream=upstream)
+    peer = Provider("peer")
+    iterator = make_router(local, peer).stream_chat([], close_before_terminal=False)
+    closer = None
+    try:
+        terminal = await asyncio.wait_for(anext(iterator), timeout=2)
+        assert terminal["done"] is True
+        assert terminal["content"] == "last"
+        assert upstream.reads == 1
+        assert not closing.is_set()
+        assert not upstream.closed
+
+        closer = asyncio.create_task(iterator.aclose())
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert not closer.done()
+
+        release.set()
+        if late_error:
+            with pytest.raises(RuntimeError) as caught:
+                await asyncio.wait_for(closer, timeout=2)
+            assert caught.value is cleanup_error
+        else:
+            await asyncio.wait_for(closer, timeout=2)
+
+        assert upstream.closed
+        assert upstream.reads == 1
+        assert peer.calls == []
+    finally:
+        release.set()
+        if closer is not None:
+            await asyncio.wait_for(asyncio.gather(closer, return_exceptions=True), timeout=2)
+        await iterator.aclose()
