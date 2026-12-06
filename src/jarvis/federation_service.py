@@ -506,9 +506,7 @@ class FederationService:
         self, identity: VerifiedRequest, payload: PeerControlRequest
     ) -> dict[str, Any]:
         if self.peer_control is None:
-            raise FederationCapabilityError(
-                "peer-control service is unavailable", status_code=503
-            )
+            raise FederationCapabilityError("peer-control service is unavailable", status_code=503)
         try:
             response = await self.peer_control.handle(
                 peer_id=identity.peer_id,

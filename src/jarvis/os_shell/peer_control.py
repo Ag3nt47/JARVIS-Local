@@ -475,7 +475,7 @@ class PeerControlStep:
     @classmethod
     def from_mapping(cls, value: Any) -> PeerControlStep:
         if not isinstance(value, Mapping):
-            raise ValueError("peer-control step must be an object")
+            raise TypeError("peer-control step must be an object")
         required = {"id", "action", "adapter", "target", "parameters", "expected_evidence"}
         if set(value) != required:
             raise ValueError(f"peer-control step fields must be exactly {sorted(required)}")
@@ -484,7 +484,7 @@ class PeerControlStep:
             raise ValueError("peer-control step action is not supported")
         parameters = _safe_json(value["parameters"])
         if not isinstance(parameters, dict):
-            raise ValueError("step parameters must be an object")
+            raise TypeError("step parameters must be an object")
         required_parameters, optional_parameters = _PARAMETER_FIELDS[action]
         fields = set(parameters)
         if not required_parameters <= fields or not fields <= (
@@ -573,7 +573,7 @@ class PeerControlPlan:
     @classmethod
     def from_mapping(cls, value: Any) -> PeerControlPlan:
         if not isinstance(value, Mapping):
-            raise ValueError("peer-control plan must be an object")
+            raise TypeError("peer-control plan must be an object")
         required = {"goal", "target_computer", "workspace", "steps"}
         if set(value) != required:
             raise ValueError(f"peer-control plan fields must be exactly {sorted(required)}")
@@ -686,18 +686,14 @@ class StepExecution:
             if not isinstance(normalized, dict):
                 raise ValueError("execution checkpoint must be an object")
             object.__setattr__(self, "checkpoint", normalized)
-        if self.artifact_sha256 is not None and not _SHA256_RE.fullmatch(
-            self.artifact_sha256
-        ):
+        if self.artifact_sha256 is not None and not _SHA256_RE.fullmatch(self.artifact_sha256):
             raise ValueError("artifact_sha256 must be a lowercase SHA-256 digest")
 
 
 class PeerControlRunner(Protocol):
     """Platform adapter; implementations must keep the local Stop path responsive."""
 
-    async def execute(
-        self, context: StepContext, step: PeerControlStep
-    ) -> StepExecution: ...
+    async def execute(self, context: StepContext, step: PeerControlStep) -> StepExecution: ...
 
     async def stop(self, peer_id: str, job_id: str) -> None: ...
 
@@ -915,9 +911,7 @@ class PeerControlService:
         self.runner = runner
         self._submit_lock = threading.RLock()
 
-    def _reviews(
-        self, peer_id: str, plan: PeerControlPlan
-    ) -> tuple[PeerPermissionDecision, ...]:
+    def _reviews(self, peer_id: str, plan: PeerControlPlan) -> tuple[PeerPermissionDecision, ...]:
         reviews = [
             self.permission_gate.review(
                 peer_id=peer_id,
@@ -1022,9 +1016,7 @@ class PeerControlService:
             )
             raise
         result = {"status": "queued", "accepted": True, "job_id": job_id}
-        self.approvals.record_execution(
-            approval_id, succeeded=True, actor=actor, result=result
-        )
+        self.approvals.record_execution(approval_id, succeeded=True, actor=actor, result=result)
         self.audit.append(
             actor,
             "peer_control.job.approved",
@@ -1075,10 +1067,8 @@ class PeerControlService:
             "updated_at": row["updated_at"],
         }
 
-    async def request_cancel(
-        self, peer_id: str, job_id: str, *, actor: str
-    ) -> dict[str, Any]:
-        row, was_running = self.store.request_cancel(peer_id, job_id)
+    async def request_cancel(self, peer_id: str, job_id: str, *, actor: str) -> dict[str, Any]:
+        _, was_running = self.store.request_cancel(peer_id, job_id)
         if was_running and self.runner is not None:
             await self.runner.stop(peer_id, job_id)
             self.store.interrupt(
@@ -1149,7 +1139,9 @@ class PeerControlService:
                     error_code="adapter_unavailable",
                 )
                 break
-            except Exception as exc:
+            # Adapter implementations are external boundaries and may raise
+            # arbitrary failures; normalize them into persisted job state.
+            except Exception as exc:  # noqa: BLE001
                 self.store.interrupt(
                     peer_id,
                     job_id,
@@ -1261,9 +1253,7 @@ class PeerControlService:
         )
         return status
 
-    async def handle(
-        self, *, peer_id: str, request_id: str, request: Any
-    ) -> dict[str, Any]:
+    async def handle(self, *, peer_id: str, request_id: str, request: Any) -> dict[str, Any]:
         operation = request.operation
         if operation == "submit":
             return self.submit(
@@ -1275,9 +1265,7 @@ class PeerControlService:
         if operation == "status":
             return self.status(peer_id, request.job_id)
         if operation == "cancel":
-            return await self.request_cancel(
-                peer_id, request.job_id, actor=f"federation:{peer_id}"
-            )
+            return await self.request_cancel(peer_id, request.job_id, actor=f"federation:{peer_id}")
         raise ValueError("unsupported peer-control operation")
 
 

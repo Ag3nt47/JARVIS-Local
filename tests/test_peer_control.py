@@ -431,19 +431,13 @@ async def test_local_stop_interrupts_running_adapter_and_is_idempotent(database,
         job_id="peer-job-stop-0001",
         plan=PeerControlPlan.from_mapping(plan(step("verify", "verify.output"))),
     )
-    running = asyncio.create_task(
-        peer.run("macbook.peer", "peer-job-stop-0001", actor="jarvis")
-    )
+    running = asyncio.create_task(peer.run("macbook.peer", "peer-job-stop-0001", actor="jarvis"))
     await asyncio.wait_for(runner.started.wait(), timeout=2)
-    cancelled = await peer.request_cancel(
-        "macbook.peer", "peer-job-stop-0001", actor="local-owner"
-    )
+    cancelled = await peer.request_cancel("macbook.peer", "peer-job-stop-0001", actor="local-owner")
     assert cancelled["state"] == JobState.CANCELLED
     assert (await running)["state"] == JobState.CANCELLED
     assert runner.stops
-    repeated = await peer.request_cancel(
-        "macbook.peer", "peer-job-stop-0001", actor="local-owner"
-    )
+    repeated = await peer.request_cancel("macbook.peer", "peer-job-stop-0001", actor="local-owner")
     assert repeated["state"] == JobState.CANCELLED
 
 

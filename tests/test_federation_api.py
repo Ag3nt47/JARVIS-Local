@@ -322,9 +322,7 @@ async def test_signed_peer_job_routes_to_local_approval_status_and_stop(
     )
 
     async with app.router.lifespan_context(app):  # noqa: SIM117
-        async with httpx.AsyncClient(
-            transport=transport, base_url="http://127.0.0.1"
-        ) as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             submitted = await client.post(
                 FEDERATION_ENDPOINT,
                 content=submit_body,
@@ -362,9 +360,7 @@ async def test_signed_peer_job_routes_to_local_approval_status_and_stop(
             assert approved.status_code == 200
             assert approved.json()["outcome"]["status"] == "queued"
 
-            status_body = _body(
-                "control.job", {"operation": "status", "job_id": job_id}
-            )
+            status_body = _body("control.job", {"operation": "status", "job_id": job_id})
             status = await client.post(
                 FEDERATION_ENDPOINT,
                 content=status_body,
@@ -378,9 +374,7 @@ async def test_signed_peer_job_routes_to_local_approval_status_and_stop(
             assert status.status_code == 200
             assert status.json()["job"]["state"] == "queued"
 
-            cancel_body = _body(
-                "control.job", {"operation": "cancel", "job_id": job_id}
-            )
+            cancel_body = _body("control.job", {"operation": "cancel", "job_id": job_id})
             cancelled = await client.post(
                 FEDERATION_ENDPOINT,
                 content=cancel_body,
