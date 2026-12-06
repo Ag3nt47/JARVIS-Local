@@ -13,6 +13,7 @@ from jarvis.os_shell.peer_control import (
     PeerControlPlan,
     PeerControlService,
     PeerEnrollmentRegistry,
+    PeerEnrollmentSnapshot,
     PeerInferenceEnrollment,
     PeerPermissionDecision,
     StepExecution,
@@ -565,6 +566,43 @@ def test_enrollment_snapshot_exposes_only_authenticated_immutable_capabilities()
         snapshot.generation = 9
     with pytest.raises(AttributeError):
         enrolled.origin = "https://attacker.test"
+
+
+def test_registry_restores_durable_generation_and_advances_monotonically() -> None:
+    enrolled = inference_enrollment()
+    recovered = PeerEnrollmentSnapshot(41, (enrolled,))
+
+    registry = PeerEnrollmentRegistry.from_snapshot(recovered)
+
+    assert registry.snapshot() is recovered
+    assert registry.authorize(
+        generation=41,
+        peer_id="windows.node",
+        origin="https://windows.node.test:8471",
+        peer_key_id="windows.primary",
+        peer_key_sha256=PEER_KEY_DIGEST,
+        signer_key_id="local.primary",
+        tls_trust_id="peer.ca.primary",
+        scope="compute.chat",
+        model="llama3.2:3b",
+    )
+
+    replacement = registry.replace_authenticated((enrolled,))
+    assert replacement.generation == 42
+    assert not registry.authorize(
+        generation=41,
+        peer_id="windows.node",
+        origin="https://windows.node.test:8471",
+        peer_key_id="windows.primary",
+        peer_key_sha256=PEER_KEY_DIGEST,
+        signer_key_id="local.primary",
+        tls_trust_id="peer.ca.primary",
+        scope="compute.chat",
+        model="llama3.2:3b",
+    )
+
+    with pytest.raises(TypeError, match="PeerEnrollmentSnapshot"):
+        PeerEnrollmentRegistry.from_snapshot(object())
 
 
 @pytest.mark.parametrize(
