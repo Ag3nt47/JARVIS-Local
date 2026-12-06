@@ -11,18 +11,27 @@ Importing this module opens no audio or camera devices and spawns no workers.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import io
 import itertools
 import logging
 import math
+import os
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
+import wave
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, Self
+from pathlib import Path
+from typing import Any, Protocol, Self
 
 from ..audit import AuditLog
 from ..privacy import redact_sensitive_text
@@ -938,6 +947,794 @@ class UnavailableTtsAdapter:
         return None
 
 
+def _terminate_process(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=1.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _wipe_and_unlink(path: Path) -> None:
+    try:
+        if path.is_file() and not path.is_symlink():
+            size = path.stat().st_size
+            if size > 0:
+                with path.open("r+b") as handle:
+                    handle.seek(0)
+                    handle.write(b"\x00" * min(size, 65_536))
+                    remaining = size - min(size, 65_536)
+                    while remaining > 0:
+                        chunk = min(remaining, 65_536)
+                        handle.write(b"\x00" * chunk)
+                        remaining -= chunk
+                    handle.flush()
+    except OSError:
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _pcm16_to_wav_bytes(pcm16: bytes, sample_rate_hz: int) -> bytes:
+    if not isinstance(pcm16, (bytes, bytearray, memoryview)):
+        raise TypeError("PCM16 audio must be bytes-like")
+    raw = bytes(pcm16)
+    if not raw or len(raw) % 2 != 0:
+        raise ValueError("PCM16 audio must contain a non-empty even number of bytes")
+    rate = _require_positive_int(sample_rate_hz, "sample_rate_hz")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(raw)
+    return buffer.getvalue()
+
+
+def _iter_wav_pcm16_chunks(
+    wav_path: Path,
+    *,
+    chunk_bytes: int,
+    stop_event: threading.Event | None = None,
+) -> Iterator[bytes]:
+    size = _require_positive_int(chunk_bytes, "chunk_bytes")
+    if size % 2 != 0:
+        raise ValueError("chunk_bytes must be even for PCM16 frames")
+    with wave.open(str(wav_path), "rb") as wav_file:
+        if wav_file.getsampwidth() != 2:
+            raise VoicePrivacyError(
+                f"Expected 16-bit PCM WAV output, got {wav_file.getsampwidth() * 8}-bit"
+            )
+        if wav_file.getnchannels() != 1:
+            raise VoicePrivacyError(
+                f"Expected mono WAV output, got {wav_file.getnchannels()} channels"
+            )
+        frames_per_chunk = size // 2
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            chunk = wav_file.readframes(frames_per_chunk)
+            if not chunk:
+                break
+            yield chunk
+
+
+class MacOsSayTtsAdapter:
+    """Local macOS TTS adapter backed by /usr/bin/say (zero network, temp-file wiped)."""
+
+    engine_name = "macos-say"
+
+    def __init__(
+        self,
+        *,
+        executable: str | Path = "/usr/bin/say",
+        voice: str | None = None,
+        sample_rate_hz: int = 16_000,
+        chunk_bytes: int = 640,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._executable = Path(executable)
+        self._voice = voice.strip() if isinstance(voice, str) and voice.strip() else None
+        self._sample_rate_hz = _require_positive_int(sample_rate_hz, "sample_rate_hz")
+        self._chunk_bytes = _require_positive_int(chunk_bytes, "chunk_bytes")
+        if self._chunk_bytes % 2 != 0:
+            raise ValueError("chunk_bytes must be even")
+        self._timeout_seconds = _require_positive_float(timeout_seconds, "timeout_seconds")
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed and sys.platform == "darwin" and self._executable.is_file()
+
+    def synthesize(self, text: str) -> Iterator[bytes]:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Speech text must be non-empty")
+        if not self.available:
+            raise VoiceAdapterUnavailableError("macOS say TTS engine is unavailable")
+        self._stop_event.clear()
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="jarvis-say-"))
+        os.chmod(temp_dir, 0o700)
+        wav_path = temp_dir / "tts.wav"
+        command = [
+            str(self._executable),
+            "-o",
+            str(wav_path),
+            "--file-format=WAVE",
+            f"--data-format=LEI16@{self._sample_rate_hz}",
+            "-f",
+            "-",
+        ]
+        if self._voice:
+            command[1:1] = ["-v", self._voice]
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+            with self._lock:
+                self._active_proc = proc
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+            deadline = time.monotonic() + self._timeout_seconds
+            while proc.poll() is None:
+                if self._stop_event.is_set() or self._closed:
+                    _terminate_process(proc)
+                    return
+                if time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    raise VoicePrivacyError("macOS say TTS timed out")
+                time.sleep(0.01)
+
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            if self._stop_event.is_set() or self._closed:
+                return
+            if proc.returncode != 0:
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise VoicePrivacyError(
+                    f"macOS say TTS failed ({proc.returncode}): {detail or 'unknown error'}"
+                )
+            if not wav_path.is_file():
+                raise VoicePrivacyError("macOS say TTS produced no audio output")
+
+            yield from _iter_wav_pcm16_chunks(
+                wav_path,
+                chunk_bytes=self._chunk_bytes,
+                stop_event=self._stop_event,
+            )
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            _terminate_process(proc)
+            _wipe_and_unlink(wav_path)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._active_proc
+        _terminate_process(proc)
+
+    def close(self) -> None:
+        self._closed = True
+        self.stop()
+
+
+class PiperTtsAdapter:
+    """Local Piper ONNX neural TTS adapter streaming raw PCM16 from stdout."""
+
+    engine_name = "piper"
+
+    def __init__(
+        self,
+        *,
+        executable: str | Path,
+        model_path: str | Path,
+        chunk_bytes: int = 640,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._executable = Path(executable)
+        self._model_path = Path(model_path)
+        self._chunk_bytes = _require_positive_int(chunk_bytes, "chunk_bytes")
+        if self._chunk_bytes % 2 != 0:
+            raise ValueError("chunk_bytes must be even")
+        self._timeout_seconds = _require_positive_float(timeout_seconds, "timeout_seconds")
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed and self._executable.is_file() and self._model_path.is_file()
+
+    def synthesize(self, text: str) -> Iterator[bytes]:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Speech text must be non-empty")
+        if not self.available:
+            raise VoiceAdapterUnavailableError("Piper TTS engine or model is unavailable")
+        self._stop_event.clear()
+
+        command = [
+            str(self._executable),
+            "--model",
+            str(self._model_path),
+            "--output-raw",
+        ]
+        proc: subprocess.Popen[bytes] | None = None
+        remainder = b""
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+            with self._lock:
+                self._active_proc = proc
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+            deadline = time.monotonic() + self._timeout_seconds
+            while not self._stop_event.is_set() and not self._closed:
+                if time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    raise VoicePrivacyError("Piper TTS timed out")
+                raw = proc.stdout.read(self._chunk_bytes)
+                if not raw:
+                    break
+                combined = remainder + raw
+                even_len = len(combined) - (len(combined) % 2)
+                if even_len:
+                    yield combined[:even_len]
+                remainder = combined[even_len:]
+
+            if self._stop_event.is_set() or self._closed:
+                _terminate_process(proc)
+                return
+
+            returncode = proc.wait(timeout=2.0)
+            if returncode != 0:
+                stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise VoicePrivacyError(
+                    f"Piper TTS failed ({returncode}): {detail or 'unknown error'}"
+                )
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            _terminate_process(proc)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._active_proc
+        _terminate_process(proc)
+
+    def close(self) -> None:
+        self._closed = True
+        self.stop()
+
+
+class WindowsSpeechTtsAdapter:
+    """Local Windows System.Speech SAPI TTS adapter using PowerShell and wiped temp WAV."""
+
+    engine_name = "windows-sapi"
+    _POWERSHELL_SCRIPT = (
+        "$ErrorActionPreference='Stop';"
+        "Add-Type -AssemblyName System.Speech;"
+        "$text=[Console]::In.ReadToEnd();"
+        "$synth=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        "try{"
+        "if($synth.GetInstalledVoices().Count -eq 0){exit 2};"
+        "$synth.SetOutputToWaveFile($env:JARVIS_VOICE_WAV_PATH);"
+        "$synth.Speak($text)"
+        "}finally{$synth.Dispose()}"
+    )
+
+    def __init__(
+        self,
+        *,
+        powershell_executable: str | Path | None = None,
+        chunk_bytes: int = 640,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        if powershell_executable is None:
+            resolved = shutil.which("powershell.exe") or shutil.which("powershell")
+            self._executable = Path(resolved) if resolved else None
+        else:
+            self._executable = Path(powershell_executable)
+        self._chunk_bytes = _require_positive_int(chunk_bytes, "chunk_bytes")
+        if self._chunk_bytes % 2 != 0:
+            raise ValueError("chunk_bytes must be even")
+        self._timeout_seconds = _require_positive_float(timeout_seconds, "timeout_seconds")
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return (
+            not self._closed
+            and sys.platform == "win32"
+            and self._executable is not None
+            and self._executable.is_file()
+        )
+
+    def probe(self) -> bool:
+        if not self.available:
+            return False
+        assert self._executable is not None
+        script = (
+            "Add-Type -AssemblyName System.Speech;"
+            "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "try{if($s.GetInstalledVoices().Count -gt 0){exit 0}else{exit 2}}"
+            "finally{$s.Dispose()}"
+        )
+        try:
+            result = subprocess.run(
+                [str(self._executable), "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10.0,
+                shell=False,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    def synthesize(self, text: str) -> Iterator[bytes]:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Speech text must be non-empty")
+        if not self.available:
+            raise VoiceAdapterUnavailableError("Windows System.Speech TTS is unavailable")
+        assert self._executable is not None
+        self._stop_event.clear()
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="jarvis-sapi-tts-"))
+        wav_path = temp_dir / "tts.wav"
+        env = os.environ.copy()
+        env["JARVIS_VOICE_WAV_PATH"] = str(wav_path)
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    str(self._executable),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    self._POWERSHELL_SCRIPT,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                env=env,
+                shell=False,
+            )
+            with self._lock:
+                self._active_proc = proc
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+            deadline = time.monotonic() + self._timeout_seconds
+            while proc.poll() is None:
+                if self._stop_event.is_set() or self._closed:
+                    _terminate_process(proc)
+                    return
+                if time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    raise VoicePrivacyError("Windows System.Speech TTS timed out")
+                time.sleep(0.01)
+
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            if self._stop_event.is_set() or self._closed:
+                return
+            if proc.returncode == 2:
+                raise VoiceAdapterUnavailableError("No Windows SAPI TTS voice is installed")
+            if proc.returncode != 0:
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise VoicePrivacyError(
+                    f"Windows System.Speech TTS failed ({proc.returncode}): "
+                    f"{detail or 'unknown error'}"
+                )
+            if not wav_path.is_file():
+                raise VoicePrivacyError("Windows System.Speech TTS produced no audio output")
+
+            yield from _iter_wav_pcm16_chunks(
+                wav_path,
+                chunk_bytes=self._chunk_bytes,
+                stop_event=self._stop_event,
+            )
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            _terminate_process(proc)
+            _wipe_and_unlink(wav_path)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._active_proc
+        _terminate_process(proc)
+
+    def close(self) -> None:
+        self._closed = True
+        self.stop()
+
+
+class WhisperCliSttAdapter:
+    """Local whisper.cpp CLI STT adapter operating on ephemeral 0o700 WAV files."""
+
+    engine_name = "whisper-cli"
+
+    def __init__(
+        self,
+        *,
+        executable: str | Path,
+        model_path: str | Path,
+        language: str = "en",
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        self._executable = Path(executable)
+        self._model_path = Path(model_path)
+        clean_lang = language.strip()
+        if not clean_lang or len(clean_lang) > 16 or not clean_lang.replace("-", "").isalpha():
+            raise ValueError("language must be a short alphabetic code")
+        self._language = clean_lang
+        self._timeout_seconds = _require_positive_float(timeout_seconds, "timeout_seconds")
+        self._lock = threading.Lock()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return not self._closed and self._executable.is_file() and self._model_path.is_file()
+
+    def transcribe(self, pcm16: bytes, sample_rate_hz: int) -> str:
+        if not self.available:
+            raise VoiceAdapterUnavailableError("whisper-cli STT engine or model is unavailable")
+        wav_bytes = _pcm16_to_wav_bytes(pcm16, sample_rate_hz)
+        temp_dir = Path(tempfile.mkdtemp(prefix="jarvis-whisper-"))
+        os.chmod(temp_dir, 0o700)
+        wav_path = temp_dir / "utterance.wav"
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            wav_path.write_bytes(wav_bytes)
+            command = [
+                str(self._executable),
+                "-m",
+                str(self._model_path),
+                "-f",
+                str(wav_path),
+                "-l",
+                self._language,
+                "--no-timestamps",
+                "-nt",
+            ]
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+            )
+            with self._lock:
+                self._active_proc = proc
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=self._timeout_seconds)
+            if proc.returncode != 0:
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise VoicePrivacyError(
+                    f"whisper-cli STT failed ({proc.returncode}): {detail or 'unknown error'}"
+                )
+            lines = [
+                line.strip()
+                for line in stdout_bytes.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+            return " ".join(lines)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process(proc)
+            raise VoicePrivacyError("whisper-cli STT timed out") from exc
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            _terminate_process(proc)
+            _wipe_and_unlink(wav_path)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def close(self) -> None:
+        self._closed = True
+        with self._lock:
+            proc = self._active_proc
+        _terminate_process(proc)
+
+
+class FasterWhisperSttAdapter:
+    """In-memory local faster-whisper STT adapter with local_files_only=True."""
+
+    engine_name = "faster-whisper"
+
+    def __init__(
+        self,
+        *,
+        model_path: str | Path,
+        device: str = "cpu",
+        compute_type: str = "int8",
+        language: str = "en",
+    ) -> None:
+        self._model_path = Path(model_path)
+        self._device = device
+        self._compute_type = compute_type
+        self._language = language
+        self._lock = threading.Lock()
+        self._model: Any = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return (
+            not self._closed
+            and importlib.util.find_spec("faster_whisper") is not None
+            and self._model_path.exists()
+        )
+
+    def _get_model(self) -> Any:
+        with self._lock:
+            if self._closed:
+                raise VoiceAdapterUnavailableError("faster-whisper STT adapter is closed")
+            if self._model is None:
+                try:
+                    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+                except ImportError as exc:
+                    raise VoiceAdapterUnavailableError(
+                        "faster-whisper package is not installed"
+                    ) from exc
+                self._model = WhisperModel(
+                    str(self._model_path),
+                    device=self._device,
+                    compute_type=self._compute_type,
+                    local_files_only=True,
+                )
+            return self._model
+
+    def transcribe(self, pcm16: bytes, sample_rate_hz: int) -> str:
+        if not self.available:
+            raise VoiceAdapterUnavailableError("faster-whisper STT model is unavailable")
+        wav_bytes = _pcm16_to_wav_bytes(pcm16, sample_rate_hz)
+        model = self._get_model()
+        segments, _info = model.transcribe(io.BytesIO(wav_bytes), language=self._language)
+        parts = [str(getattr(seg, "text", "")).strip() for seg in segments]
+        return " ".join(part for part in parts if part)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._model = None
+
+
+class WindowsSpeechSttAdapter:
+    """Local Windows System.Speech dictation STT adapter (zero network)."""
+
+    engine_name = "windows-speech"
+    _POWERSHELL_SCRIPT = (
+        "$ErrorActionPreference='Stop';"
+        "Add-Type -AssemblyName System.Speech;"
+        "$recognizers=[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers();"
+        "if($recognizers.Count -eq 0){exit 2};"
+        "$engine=New-Object System.Speech.Recognition.SpeechRecognitionEngine($recognizers[0]);"
+        "try{"
+        "$engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar));"
+        "$engine.SetInputToWaveFile($env:JARVIS_VOICE_WAV_PATH);"
+        "$res=$engine.Recognize();"
+        "if($null -ne $res){[Console]::Out.Write($res.Text)}"
+        "}finally{$engine.Dispose()}"
+    )
+
+    def __init__(
+        self,
+        *,
+        powershell_executable: str | Path | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        if powershell_executable is None:
+            resolved = shutil.which("powershell.exe") or shutil.which("powershell")
+            self._executable = Path(resolved) if resolved else None
+        else:
+            self._executable = Path(powershell_executable)
+        self._timeout_seconds = _require_positive_float(timeout_seconds, "timeout_seconds")
+        self._lock = threading.Lock()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def available(self) -> bool:
+        return (
+            not self._closed
+            and sys.platform == "win32"
+            and self._executable is not None
+            and self._executable.is_file()
+        )
+
+    def probe(self) -> bool:
+        if not self.available:
+            return False
+        assert self._executable is not None
+        script = (
+            "Add-Type -AssemblyName System.Speech;"
+            "$r=[System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers();"
+            "if($r.Count -gt 0){exit 0}else{exit 2}"
+        )
+        try:
+            result = subprocess.run(
+                [str(self._executable), "-NoProfile", "-NonInteractive", "-Command", script],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10.0,
+                shell=False,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    def transcribe(self, pcm16: bytes, sample_rate_hz: int) -> str:
+        if not self.available:
+            raise VoiceAdapterUnavailableError("Windows System.Speech STT is unavailable")
+        assert self._executable is not None
+        wav_bytes = _pcm16_to_wav_bytes(pcm16, sample_rate_hz)
+        temp_dir = Path(tempfile.mkdtemp(prefix="jarvis-sapi-stt-"))
+        wav_path = temp_dir / "utterance.wav"
+        env = os.environ.copy()
+        env["JARVIS_VOICE_WAV_PATH"] = str(wav_path)
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            wav_path.write_bytes(wav_bytes)
+            proc = subprocess.Popen(
+                [
+                    str(self._executable),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    self._POWERSHELL_SCRIPT,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                shell=False,
+            )
+            with self._lock:
+                self._active_proc = proc
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=self._timeout_seconds)
+            if proc.returncode == 2:
+                raise VoiceAdapterUnavailableError("No Windows speech recognizer is installed")
+            if proc.returncode != 0:
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise VoicePrivacyError(
+                    f"Windows System.Speech STT failed ({proc.returncode}): "
+                    f"{detail or 'unknown error'}"
+                )
+            return stdout_bytes.decode("utf-8", errors="replace").strip()
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process(proc)
+            raise VoicePrivacyError("Windows System.Speech STT timed out") from exc
+        finally:
+            with self._lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+            _terminate_process(proc)
+            _wipe_and_unlink(wav_path)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def close(self) -> None:
+        self._closed = True
+        with self._lock:
+            proc = self._active_proc
+        _terminate_process(proc)
+
+
+def discover_local_voice_adapters(
+    *,
+    env: Mapping[str, str] | None = None,
+    probe_os_engines: bool = False,
+) -> tuple[SttAdapter, TtsAdapter]:
+    """Discover local offline STT and TTS adapters without opening hardware devices."""
+
+    environ = os.environ if env is None else env
+    stt_mode = environ.get("JARVIS_LOCAL_STT", "").strip().casefold()
+    tts_mode = environ.get("JARVIS_LOCAL_TTS", "").strip().casefold()
+
+    stt: SttAdapter = UnavailableSttAdapter()
+    if stt_mode not in {"none", "off", "disabled", "false", "0"}:
+        whisper_model = environ.get("JARVIS_WHISPER_MODEL", "").strip()
+        whisper_cli = (
+            environ.get("JARVIS_WHISPER_CLI", "").strip()
+            or shutil.which("whisper-cli")
+            or shutil.which("whisper-cpp")
+            or ""
+        )
+        faster_model = environ.get("JARVIS_FASTER_WHISPER_MODEL", "").strip()
+        if whisper_cli and whisper_model:
+            candidate_stt = WhisperCliSttAdapter(
+                executable=whisper_cli,
+                model_path=whisper_model,
+                language=environ.get("JARVIS_VOICE_LANGUAGE", "en").strip() or "en",
+            )
+            if candidate_stt.available:
+                stt = candidate_stt
+        if not stt.available and faster_model:
+            candidate_fw = FasterWhisperSttAdapter(
+                model_path=faster_model,
+                language=environ.get("JARVIS_VOICE_LANGUAGE", "en").strip() or "en",
+            )
+            if candidate_fw.available:
+                stt = candidate_fw
+        if not stt.available and sys.platform == "win32":
+            win_stt = WindowsSpeechSttAdapter()
+            if win_stt.available and (
+                stt_mode == "windows" or (probe_os_engines and win_stt.probe())
+            ):
+                stt = win_stt
+
+    tts: TtsAdapter = UnavailableTtsAdapter()
+    if tts_mode not in {"none", "off", "disabled", "false", "0"}:
+        piper_model = environ.get("JARVIS_PIPER_MODEL", "").strip()
+        piper_bin = environ.get("JARVIS_PIPER_BIN", "").strip() or shutil.which("piper") or ""
+        if piper_bin and piper_model:
+            candidate_piper = PiperTtsAdapter(executable=piper_bin, model_path=piper_model)
+            if candidate_piper.available:
+                tts = candidate_piper
+        if not tts.available and sys.platform == "darwin":
+            say_adapter = MacOsSayTtsAdapter(
+                voice=environ.get("JARVIS_MACOS_VOICE"),
+            )
+            if say_adapter.available:
+                tts = say_adapter
+        if not tts.available and sys.platform == "win32":
+            win_tts = WindowsSpeechTtsAdapter()
+            if win_tts.available and (not probe_os_engines or win_tts.probe()):
+                tts = win_tts
+
+    return stt, tts
+
+
 @dataclass(frozen=True, slots=True)
 class VoiceFrameResult:
     state: VoiceState
@@ -1182,6 +1979,75 @@ class LocalVoiceSession:
                         if previous_state is not VoiceState.CLOSED
                         else VoiceState.CLOSED
                     )
+        sanitized = (
+            redact_sensitive_text(transcript)
+            if self.policy.redact_audit_transcripts
+            else transcript
+        )
+        self._audit_event(
+            actor,
+            "os_shell.voice_transcribed",
+            "voice:stt",
+            {"chars": len(sanitized), "engine": self._stt.engine_name},
+        )
+        return transcript
+
+    def transcribe_pcm16(
+        self,
+        pcm16: bytes | bytearray | memoryview,
+        *,
+        sample_rate_hz: int | None = None,
+        actor: str = "user",
+    ) -> str:
+        """Transcribe one bounded PCM16 buffer locally and wipe volatile audio bytes."""
+        if not isinstance(pcm16, (bytes, bytearray, memoryview)):
+            raise TypeError("pcm16 must be bytes-like")
+        rate = (
+            self.policy.sample_rate_hz
+            if sample_rate_hz is None
+            else _require_positive_int(sample_rate_hz, "sample_rate_hz")
+        )
+        if len(pcm16) == 0 or len(pcm16) % 2 != 0:
+            raise ValueError("PCM16 audio must contain a non-empty even number of bytes")
+        if len(pcm16) > self.policy.max_utterance_bytes:
+            raise ValueError("PCM16 utterance exceeds max_utterance_bytes")
+
+        opened_temp_handle = False
+        temp_handle_id: str | None = None
+        volatile = bytearray(pcm16)
+        with self._lock:
+            self._ensure_mic_ready()
+            if self._mic_handle_id is None and self._mic_factory is not None:
+                temp_handle_id, _ = self.sensors.open_sensor(
+                    SensorKind.MICROPHONE, self._mic_factory, actor=actor
+                )
+                self._mic_handle_id = temp_handle_id
+                opened_temp_handle = True
+            previous_state = self._state
+            self._state = VoiceState.TRANSCRIBING
+        try:
+            transcript = self._stt.transcribe(bytes(volatile), rate)
+            self._ensure_mic_ready()
+        finally:
+            _wipe_bytearray(volatile)
+            with self._lock:
+                if opened_temp_handle and self._mic_handle_id == temp_handle_id:
+                    self._mic_handle_id = None
+                else:
+                    temp_handle_id = None
+                if self.sensors.is_killed(SensorKind.MICROPHONE):
+                    self._state = VoiceState.KILLED
+                elif self._state is VoiceState.TRANSCRIBING:
+                    self._state = (
+                        previous_state
+                        if previous_state is not VoiceState.CLOSED
+                        else VoiceState.CLOSED
+                    )
+            if temp_handle_id is not None:
+                self.sensors.release_handle(
+                    temp_handle_id, actor=actor, reason="transcribe_complete"
+                )
+
         sanitized = (
             redact_sensitive_text(transcript)
             if self.policy.redact_audit_transcripts

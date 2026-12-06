@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import io
 import math
 import struct
+import subprocess
+import sys
 import threading
+import wave
 import weakref
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +20,10 @@ from jarvis.database import Database
 from jarvis.os_shell.voice_privacy import (
     EchoRejector,
     EnergyVadDetector,
+    FasterWhisperSttAdapter,
     LocalVoiceSession,
+    MacOsSayTtsAdapter,
+    PiperTtsAdapter,
     ReferenceWakeWordDetector,
     SensorKilledError,
     SensorKind,
@@ -22,6 +31,10 @@ from jarvis.os_shell.voice_privacy import (
     VoiceAdapterUnavailableError,
     VoicePrivacyPolicy,
     VoiceState,
+    WhisperCliSttAdapter,
+    WindowsSpeechSttAdapter,
+    WindowsSpeechTtsAdapter,
+    discover_local_voice_adapters,
     pcm16_rms,
 )
 
@@ -484,6 +497,215 @@ async def test_async_speak_cancellation_and_kill_switch_leak_free_cleanup(tmp_pa
         gc.collect()
         assert session_ref() is None
         assert sensors.active_handle_ids() == ()
+        assert audit.verify()["valid"] is True
+    finally:
+        db.close()
+
+
+def _write_wav_file(path: Path, pcm16: bytes, *, sample_rate_hz: int = 16_000) -> None:
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate_hz)
+        handle.writeframes(pcm16)
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not Path("/usr/bin/say").is_file(),
+    reason="Real macOS /usr/bin/say integration check",
+)
+def test_macos_say_tts_adapter_and_session_speak_live(tmp_path: Path) -> None:
+    db = Database(tmp_path / "voice-say.db")
+    db.initialize()
+    try:
+        audit = AuditLog(db)
+        sensors = SensorPrivacyController(audit=audit)
+        speaker_handle = FakeHandle()
+        tts = MacOsSayTtsAdapter(chunk_bytes=640)
+        assert tts.available is True
+        session = LocalVoiceSession(
+            sensors,
+            speaker_factory=lambda: speaker_handle,
+            tts=tts,
+            audit=audit,
+        )
+        observed_chunks: list[bytes] = []
+        result = session.speak("JARVIS online", on_chunk=observed_chunks.append, actor="tester")
+        assert result["completed"] is True
+        assert result["interrupted"] is False
+        assert result["chunks"] > 0
+        assert result["bytes"] > 0
+        assert len(observed_chunks) == result["chunks"]
+        assert all(len(chunk) % 2 == 0 for chunk in observed_chunks)
+        assert speaker_handle.closed is True
+        assert sensors.active_handle_ids(SensorKind.SPEAKER) == ()
+        session.close()
+        assert audit.verify()["valid"] is True
+    finally:
+        db.close()
+
+
+def test_local_stt_and_tts_subprocess_adapters_and_discovery(tmp_path: Path, monkeypatch) -> None:
+    fake_cli = tmp_path / "whisper-cli"
+    fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_model = tmp_path / "ggml-base.en.bin"
+    fake_model.write_bytes(b"model")
+    fake_piper = tmp_path / "piper"
+    fake_piper.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_piper_model = tmp_path / "en_US.onnx"
+    fake_piper_model.write_bytes(b"onnx")
+
+    stt, tts = discover_local_voice_adapters(
+        env={
+            "JARVIS_WHISPER_CLI": str(fake_cli),
+            "JARVIS_WHISPER_MODEL": str(fake_model),
+            "JARVIS_PIPER_BIN": str(fake_piper),
+            "JARVIS_PIPER_MODEL": str(fake_piper_model),
+        }
+    )
+    assert isinstance(stt, WhisperCliSttAdapter)
+    assert isinstance(tts, PiperTtsAdapter)
+    assert stt.available is True and tts.available is True
+
+    disabled_stt, disabled_tts = discover_local_voice_adapters(
+        env={"JARVIS_LOCAL_STT": "none", "JARVIS_LOCAL_TTS": "disabled"}
+    )
+    assert disabled_stt.available is False and disabled_stt.engine_name == "none"
+    assert disabled_tts.available is False and disabled_tts.engine_name == "none"
+
+    class FakeWhisperProc:
+        def __init__(self, command, **_kwargs) -> None:
+            self.command = command
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, timeout=None):
+            del timeout
+            wav_file = Path(self.command[self.command.index("-f") + 1])
+            assert wav_file.is_file()
+            return b"status report\n", b""
+
+    monkeypatch.setattr(subprocess, "Popen", FakeWhisperProc)
+    assert stt.transcribe(_tone_frame(7000), 16_000) == "status report"
+
+    raw_pcm = _tone_frame(9000, samples=320) + _tone_frame(5000, samples=160)
+
+    class FakePiperProc:
+        def __init__(self, command, **_kwargs) -> None:
+            self.command = command
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(raw_pcm)
+            self.stderr = io.BytesIO()
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            del timeout
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakePiperProc)
+    chunks = list(tts.synthesize("systems nominal"))
+    assert b"".join(chunks) == raw_pcm
+
+    # Windows System.Speech STT/TTS adapters write and clean up ephemeral WAV files via env var.
+    fake_ps = tmp_path / "powershell.exe"
+    fake_ps.write_text("ps", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    win_tts = WindowsSpeechTtsAdapter(powershell_executable=fake_ps, chunk_bytes=320)
+    win_stt = WindowsSpeechSttAdapter(powershell_executable=fake_ps)
+    assert win_tts.available is True and win_stt.available is True
+
+    class FakeWinSpeechProc:
+        def __init__(self, command, **kwargs) -> None:
+            del command
+            env = kwargs["env"]
+            self._wav_path = Path(env["JARVIS_VOICE_WAV_PATH"])
+            self.stdin = io.BytesIO()
+            self.stderr = io.BytesIO()
+            self.returncode = 0
+            if "SpeechSynthesizer" in kwargs.get("command_str", ""):
+                _write_wav_file(self._wav_path, raw_pcm)
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            del timeout
+            assert self._wav_path.is_file()
+            return b"windows voice ok", b""
+
+    def fake_win_popen(command, **kwargs):
+        proc = FakeWinSpeechProc(command, env=kwargs["env"], command_str=command[-1])
+        if "SpeechSynthesizer" in command[-1]:
+            _write_wav_file(Path(kwargs["env"]["JARVIS_VOICE_WAV_PATH"]), raw_pcm)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_win_popen)
+    assert b"".join(win_tts.synthesize("hello windows")) == raw_pcm
+    assert win_stt.transcribe(raw_pcm, 16_000) == "windows voice ok"
+
+
+def test_faster_whisper_adapter_and_session_transcribe_pcm16(tmp_path: Path, monkeypatch) -> None:
+    model_dir = tmp_path / "fw-model"
+    model_dir.mkdir()
+    loaded_args: list[dict[str, object]] = []
+
+    class FakeModel:
+        def __init__(self, path: str, **kwargs) -> None:
+            loaded_args.append({"path": path, **kwargs})
+
+        def transcribe(self, audio_io: io.BytesIO, *, language: str):
+            assert language == "en"
+            with wave.open(audio_io, "rb") as wav_file:
+                assert wav_file.getframerate() == 16_000
+                assert wav_file.getsampwidth() == 2
+            return [SimpleNamespace(text=" hello "), SimpleNamespace(text="jarvis ")], None
+
+    fake_module = SimpleNamespace(WhisperModel=FakeModel)
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_module)
+    monkeypatch.setattr(
+        "jarvis.os_shell.voice_privacy.importlib.util.find_spec",
+        lambda name: object() if name == "faster_whisper" else None,
+    )
+
+    stt = FasterWhisperSttAdapter(model_path=model_dir)
+    assert stt.available is True
+
+    db = Database(tmp_path / "transcribe.db")
+    db.initialize()
+    try:
+        audit = AuditLog(db)
+        sensors = SensorPrivacyController(audit=audit)
+        mic_handle = FakeHandle()
+        session = LocalVoiceSession(
+            sensors,
+            mic_factory=lambda: mic_handle,
+            stt=stt,
+            audit=audit,
+        )
+        pcm = bytearray(_tone_frame(9000))
+        transcript = session.transcribe_pcm16(pcm, sample_rate_hz=16_000, actor="tester")
+        assert transcript == "hello jarvis"
+        assert loaded_args == [
+            {
+                "path": str(model_dir),
+                "device": "cpu",
+                "compute_type": "int8",
+                "local_files_only": True,
+            }
+        ]
+        assert mic_handle.closed is True
+        assert sensors.active_handle_ids(SensorKind.MICROPHONE) == ()
+
+        sensors.kill(SensorKind.MICROPHONE, actor="tester")
+        with pytest.raises(SensorKilledError):
+            session.transcribe_pcm16(_tone_frame(9000))
+        session.close()
         assert audit.verify()["valid"] is True
     finally:
         db.close()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import sys
@@ -60,6 +62,15 @@ from .federation_service import (
 )
 from .orchestration import TERMINAL_STATES, OrchestrationService, TurnCancelled
 from .os_shell.inference_runtime import ChatInferenceRuntime
+from .os_shell.voice_privacy import (
+    LocalVoiceSession,
+    SensorKilledError,
+    SensorKind,
+    SensorPrivacyController,
+    VoiceAdapterUnavailableError,
+    VoicePrivacyError,
+    discover_local_voice_adapters,
+)
 from .phone_voice import (
     PhoneVoiceError,
     PhoneVoiceService,
@@ -226,6 +237,19 @@ class SignalRouteUpdate(PartialCommunicationRoute):
 class TelegramRouteUpdate(PartialCommunicationRoute):
     enabled: bool | None = None
     chat_id: str | None = Field(default=None, pattern=r"^-?[1-9][0-9]{4,19}$")
+
+
+class VoiceSensorActionRequest(ApiModel):
+    reason: str = Field(default="operator", min_length=1, max_length=200)
+
+
+class VoiceSpeakRequest(ApiModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class VoiceTranscribeRequest(ApiModel):
+    pcm16_base64: str = Field(min_length=4, max_length=8_000_000)
+    sample_rate_hz: int = Field(default=16_000, ge=8000, le=48_000)
 
 
 class DiscordRouteUpdate(PartialCommunicationRoute):
@@ -398,6 +422,14 @@ class Services:
         self.nodes = NodeService(self.database)
         self.angerona_tactics = AngeronaTacticService(self.database, self.audit)
         self.phone_voice = PhoneVoiceService.from_environment(self.database, self.audit)
+        self.sensors = SensorPrivacyController(audit=self.audit)
+        stt_adapter, tts_adapter = discover_local_voice_adapters()
+        self.voice = LocalVoiceSession(
+            self.sensors,
+            stt=stt_adapter,
+            tts=tts_adapter,
+            audit=self.audit,
+        )
         self.tools = ToolRegistry(
             settings,
             self.audit,
@@ -662,6 +694,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if _shutdown_error is None:
                     _shutdown_error = exc
             try:
+                services.voice.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                services.sensors.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
                 services.federation.close()
             except BaseException as exc:  # noqa: BLE001
                 if _shutdown_error is None:
@@ -736,6 +778,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=exc.status_code,
             media_type="application/xml",
         )
+
+    @app.exception_handler(SensorKilledError)
+    async def sensor_killed_error(_: Request, exc: SensorKilledError) -> JSONResponse:
+        return JSONResponse(status_code=423, content={"detail": str(exc)})
+
+    @app.exception_handler(VoiceAdapterUnavailableError)
+    async def voice_adapter_unavailable(
+        _: Request, exc: VoiceAdapterUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(VoicePrivacyError)
+    async def voice_privacy_error(_: Request, exc: VoicePrivacyError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(CommunicationRateLimitError)
     async def communication_rate_limit(
@@ -981,14 +1037,76 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/voice/capabilities")
     async def voice_capabilities() -> dict[str, Any]:
+        caps = services.voice.capabilities()
         return {
             "transport": "ndjson",
             "streaming_text": True,
             "cancellable_turns": True,
-            "local_stt": False,
-            "local_tts": False,
-            "wake_word": False,
-            "note": "Audio remains explicit browser/WebView capture until local STT/TTS adapters are installed.",
+            **caps,
+            "metrics": services.voice.metrics(),
+            "note": (
+                "Local voice adapters are active under SensorPrivacyController."
+                if caps["local_stt"] or caps["local_tts"]
+                else "Audio remains explicit browser/WebView capture until local STT/TTS adapters are installed."
+            ),
+        }
+
+    @app.get("/api/voice/status")
+    async def voice_status() -> dict[str, Any]:
+        return {
+            "capabilities": services.voice.capabilities(),
+            "metrics": services.voice.metrics(),
+            "sensors": services.sensors.status(),
+        }
+
+    @app.post("/api/voice/sensors/{sensor}/kill")
+    async def kill_voice_sensor(
+        sensor: SensorKind, body: VoiceSensorActionRequest | None = None
+    ) -> dict[str, Any]:
+        reason = body.reason if body is not None else "operator"
+        return services.sensors.kill(sensor, actor="operator", reason=reason)
+
+    @app.post("/api/voice/sensors/{sensor}/enable")
+    async def enable_voice_sensor(
+        sensor: SensorKind, body: VoiceSensorActionRequest | None = None
+    ) -> dict[str, Any]:
+        reason = body.reason if body is not None else "operator"
+        return services.sensors.enable(sensor, actor="operator", reason=reason)
+
+    @app.post("/api/voice/barge-in")
+    async def voice_barge_in() -> dict[str, Any]:
+        interrupted = services.voice.barge_in(actor="operator")
+        return {"barge_in": interrupted, "metrics": services.voice.metrics()}
+
+    @app.post("/api/voice/speak")
+    async def voice_speak(body: VoiceSpeakRequest) -> dict[str, Any]:
+        result = await asyncio.to_thread(services.voice.speak, body.text, actor="operator")
+        return {
+            "tts_engine": services.voice.capabilities()["tts_engine"],
+            **result,
+            "metrics": services.voice.metrics(),
+        }
+
+    @app.post("/api/voice/transcribe")
+    async def voice_transcribe(body: VoiceTranscribeRequest) -> dict[str, Any]:
+        try:
+            raw_audio = bytearray(base64.b64decode(body.pcm16_base64, validate=True))
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 PCM16 audio") from exc
+        try:
+            transcript = await asyncio.to_thread(
+                services.voice.transcribe_pcm16,
+                raw_audio,
+                sample_rate_hz=body.sample_rate_hz,
+                actor="operator",
+            )
+        finally:
+            raw_audio[:] = b"\x00" * len(raw_audio)
+            raw_audio.clear()
+        return {
+            "transcript": transcript,
+            "stt_engine": services.voice.capabilities()["stt_engine"],
+            "metrics": services.voice.metrics(),
         }
 
     @app.post("/api/chat/stream")
