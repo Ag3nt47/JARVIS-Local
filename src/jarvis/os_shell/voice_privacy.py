@@ -1818,33 +1818,86 @@ def _is_playback_sink(handle: object) -> TypeGuard[PlaybackSink]:
 
 
 _PLAYBACK_JOIN_SECONDS = 2.0
+_MCI_START_SECONDS = 2.0
 
 
-class _WinsoundPlayback:
-    """Synchronous winsound playback on a worker thread; done is set when the call returns."""
+def _mci(command: str) -> str:
+    """Send one MCI command string from the calling thread and return its reply."""
+    if sys.platform != "win32":
+        raise VoiceAdapterUnavailableError("MCI playback is only available on Windows")
+    import ctypes
+    from ctypes import wintypes
 
-    def __init__(self, wav_path: Path) -> None:
+    winmm = ctypes.WinDLL("winmm")
+    send = winmm.mciSendStringW
+    send.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, wintypes.HANDLE]
+    send.restype = wintypes.DWORD
+    reply = ctypes.create_unicode_buffer(256)
+    code = send(command, reply, len(reply), None)
+    if code:
+        message = ctypes.create_unicode_buffer(256)
+        winmm.mciGetErrorStringW(code, message, len(message))
+        raise OSError(f"MCI error {code}: {message.value}")
+    return reply.value
+
+
+class _MciPlayback:
+    """Windows MCI playback owned by one worker thread.
+
+    The worker opens, plays, polls and closes its own alias, so stop() only sets an event.
+    done is set after the alias is closed, when the WAV file is no longer open.
+    """
+
+    def __init__(self, wav_path: Path, *, poll_seconds: float = 0.01) -> None:
         self.done = threading.Event()
+        self.stop_requested = threading.Event()
         self.error: BaseException | None = None
+        self._poll_seconds = poll_seconds
         self.thread = threading.Thread(
-            target=self._run, args=(str(wav_path),), name="jarvis-winsound", daemon=True
+            target=self._run, args=(str(wav_path),), name="jarvis-mci-playback", daemon=True
         )
 
-    def _run(self, path: str) -> None:
-        import winsound
+    def stop(self) -> None:
+        self.stop_requested.set()
 
+    def _run(self, path: str) -> None:
+        alias = f"jarvisplay{id(self):x}"
+        opened = False
         try:
-            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+            if '"' in path:
+                raise VoicePrivacyError("Playback path contains a quote character")
+            _mci(f'open "{path}" type waveaudio alias {alias}')
+            opened = True
+            _mci(f"set {alias} time format milliseconds")
+            _mci(f"play {alias}")
+            started = False
+            deadline = time.monotonic() + _MCI_START_SECONDS
+            while not self.stop_requested.wait(self._poll_seconds):
+                if _mci(f"status {alias} mode") == "playing":
+                    started = True
+                    continue
+                if started:
+                    break
+                position = int(_mci(f"status {alias} position") or 0)
+                if position >= int(_mci(f"status {alias} length") or 0):
+                    break
+                if time.monotonic() >= deadline:
+                    raise VoicePrivacyError("Windows audio playback did not start")
         except Exception as exc:  # noqa: BLE001 - reported by drain() as a playback failure
             self.error = exc
         finally:
+            if opened:
+                try:
+                    _mci(f"close {alias}")
+                except OSError:
+                    pass
             self.done.set()
 
 
 class LocalWavPlaybackSink:
     """Play buffered PCM16 mono audio from a private temporary WAV file.
 
-    Windows plays the file with a synchronous winsound call on a worker thread;
+    Windows plays the file through MCI on a worker thread that owns the device alias;
     macOS and Linux use afplay or aplay. drain() blocks until playback ends or should_stop()
     fires; stop() and close() halt playback so the speaker kill switch releases the device.
     """
@@ -1901,9 +1954,9 @@ class LocalWavPlaybackSink:
                 time.sleep(self._poll_seconds)
         finally:
             self.stop()
-            if isinstance(started, _WinsoundPlayback):
+            if isinstance(started, _MciPlayback):
                 started.thread.join(timeout=_PLAYBACK_JOIN_SECONDS)
-            still_playing = isinstance(started, _WinsoundPlayback) and started.thread.is_alive()
+            still_playing = isinstance(started, _MciPlayback) and started.thread.is_alive()
             try:
                 if not still_playing:  # file still open; temp-dir cleanup removes it later
                     _wipe_and_unlink(wav_path)
@@ -1925,7 +1978,7 @@ class LocalWavPlaybackSink:
 
     def _start(self, wav_path: Path) -> object:
         if sys.platform == "win32":
-            playback = _WinsoundPlayback(wav_path)
+            playback = _MciPlayback(wav_path)
             playback.thread.start()
             return playback
         player = shutil.which("afplay" if sys.platform == "darwin" else "aplay")
@@ -1945,17 +1998,15 @@ class LocalWavPlaybackSink:
     def _finished(self, active: object) -> bool:
         if isinstance(active, subprocess.Popen):
             return active.poll() is not None
-        if isinstance(active, _WinsoundPlayback):
+        if isinstance(active, _MciPlayback):
             return active.done.is_set()
         return True
 
     def _halt(self, active: object) -> None:
         if isinstance(active, subprocess.Popen):
             _terminate_process(active)
-        elif isinstance(active, _WinsoundPlayback):
-            import winsound
-
-            winsound.PlaySound(None, 0)
+        elif isinstance(active, _MciPlayback):
+            active.stop()
             active.thread.join(timeout=_PLAYBACK_JOIN_SECONDS)
 
 

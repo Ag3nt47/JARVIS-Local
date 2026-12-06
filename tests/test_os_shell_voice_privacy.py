@@ -952,3 +952,58 @@ def test_piper_reads_rate_from_model_config_and_fails_closed(tmp_path) -> None:
     (tmp_path / "voice.onnx.json").write_text('{"audio": {"sample_rate": 22050}}', encoding="utf-8")
     configured = PiperTtsAdapter(executable=exe, model_path=model)
     assert configured.available is True and configured.output_sample_rate_hz == 22_050
+
+
+def _tone_pcm16(seconds: float, rate: int = 22050) -> bytes:
+    import math
+    import struct
+
+    count = int(rate * seconds)
+    return b"".join(
+        struct.pack("<h", int(6000 * math.sin(2 * math.pi * 440 * i / rate))) for i in range(count)
+    )
+
+
+def _play_real_tone(seconds: float, kill_after: float | None) -> tuple[bool | None, float, float]:
+    from jarvis.os_shell.voice_privacy import LocalWavPlaybackSink, VoicePrivacyError
+
+    sink = LocalWavPlaybackSink(poll_seconds=0.01)
+    sink.write(_tone_pcm16(seconds))
+    outcome: list[bool] = []
+    errors: list[VoicePrivacyError] = []
+    ended: list[float] = []
+
+    def play() -> None:
+        try:
+            outcome.append(sink.drain(22050, lambda: False))
+        except VoicePrivacyError as exc:
+            errors.append(exc)
+        ended.append(time.perf_counter())
+
+    thread = threading.Thread(target=play, daemon=True)
+    begin = killed = time.perf_counter()
+    thread.start()
+    if kill_after is not None:
+        time.sleep(kill_after)
+        killed = time.perf_counter()
+        sink.close()
+    thread.join(10)
+    assert not thread.is_alive()
+    if errors and isinstance(errors[0].__cause__, OSError):
+        pytest.skip(f"No usable Windows audio device: {errors[0].__cause__}")
+    assert not errors
+    return (outcome[0] if outcome else None), ended[0] - begin, ended[0] - killed
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Real Windows MCI playback check")
+def test_windows_mci_playback_finishes_on_its_own() -> None:
+    ok, elapsed, _ = _play_real_tone(0.5, None)
+    assert ok is True
+    assert 0.4 <= elapsed < 3.0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Real Windows MCI playback check")
+def test_windows_speaker_kill_stops_real_mci_playback_within_one_second() -> None:
+    ok, _, after_kill = _play_real_tone(5.0, 1.0)
+    assert ok is False
+    assert after_kill < 1.0
