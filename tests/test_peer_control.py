@@ -87,7 +87,11 @@ def step(
             "text": "Create a verified T rex mesh",
         },
         "application.keys": {"window_id": "main-window", "keys": ["CTRL+S"]},
-        "application.script": {"script_id": "create-trex", "arguments": {"scale": 1}},
+        "application.script": {
+            "window_id": "main-window",
+            "script_id": "create-trex",
+            "arguments": {"scale": 1},
+        },
         "workspace.write": {"relative_path": "model/notes.txt", "content": "T rex notes"},
         "build.run": {"task_id": "build-preview"},
         "software.download": {
@@ -242,7 +246,16 @@ def test_plan_accepts_only_registered_actions_and_non_secret_typed_parameters() 
         step(
             "secret",
             "application.script",
-            parameters={"script_id": "login", "arguments": {"api_token": "hidden"}},
+            parameters={
+                "window_id": "main",
+                "script_id": "login",
+                "arguments": {"api_token": "hidden"},
+            },
+        ),
+        step(
+            "unbound-script",
+            "application.script",
+            parameters={"script_id": "create-trex", "arguments": {"scale": 1}},
         ),
     ]
     for unsafe in unsafe_steps:

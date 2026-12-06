@@ -65,7 +65,7 @@ _PARAMETER_FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     ),
     "application.keys": (frozenset({"window_id", "keys"}), frozenset()),
     "application.script": (
-        frozenset({"script_id"}),
+        frozenset({"window_id", "script_id"}),
         frozenset({"arguments"}),
     ),
     "workspace.write": (
