@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any
 
 import httpx
 
+from .generation_options import GenerationOptions
+
 
 class OllamaError(RuntimeError):
     """A normalized Ollama availability or response error."""
+
+
+class OllamaUnavailable(OllamaError):
+    """A network failure or timeout eligible for configured route fallback."""
 
 
 class OllamaProvider:
@@ -44,11 +50,15 @@ class OllamaProvider:
             response.raise_for_status()
             payload = response.json()
         except httpx.ConnectError as exc:
-            raise OllamaError(
+            raise OllamaUnavailable(
                 f"Ollama is unavailable at {self.base_url}. Start Ollama and try again."
             ) from exc
         except httpx.TimeoutException as exc:
-            raise OllamaError("Ollama did not respond before the configured timeout") from exc
+            raise OllamaUnavailable("Ollama did not respond before the configured timeout") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise OllamaUnavailable("Ollama connection was interrupted") from exc
+        except httpx.RequestError as exc:
+            raise OllamaError("Ollama request failed") from exc
         except httpx.HTTPStatusError as exc:
             try:
                 detail = exc.response.json().get("error", exc.response.text)
@@ -79,6 +89,7 @@ class OllamaProvider:
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]:
         """Complete a non-streaming chat using optional native Ollama tools.
 
@@ -92,10 +103,14 @@ class OllamaProvider:
             "messages": list(messages),
             "stream": False,
             "options": {
-                "temperature": self.temperature,
+                "temperature": self.temperature
+                if options is None or options.temperature is None
+                else options.temperature,
                 "num_ctx": self.context_window,
             },
         }
+        if options is not None and options.max_tokens is not None:
+            body["options"]["num_predict"] = options.max_tokens
         if selected_model.casefold().startswith("qwen3"):
             # Keep ordinary answers thoughtful, but make bounded tool routing responsive.
             # Ollama supports Qwen3 tool calls with thinking explicitly disabled.
@@ -104,6 +119,8 @@ class OllamaProvider:
             body["tools"] = list(tools)
         try:
             payload = await self._request("POST", "/api/chat", json=body)
+        except OllamaUnavailable:
+            raise
         except OllamaError as exc:
             lowered = str(exc).lower()
             if tools and any(
@@ -124,14 +141,15 @@ class OllamaProvider:
         messages: Sequence[dict[str, Any]],
         *,
         model: str | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """Yield validated Ollama chat fragments for cancellable local playback."""
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Yield validated fragments and require an explicit completion packet."""
         body = {
             "model": model or self.chat_model,
             "messages": list(messages),
             "stream": True,
             "options": {"temperature": self.temperature, "num_ctx": self.context_window},
         }
+        terminal: dict[str, Any] | None = None
         try:
             async with self._client.stream("POST", "/api/chat", json=body) as response:
                 response.raise_for_status()
@@ -139,22 +157,47 @@ class OllamaProvider:
                     if not line.strip():
                         continue
                     payload = json.loads(line)
-                    message = payload.get("message")
+                    if not isinstance(payload, dict):
+                        raise OllamaError("Ollama stream returned an invalid packet")
+                    if "error" in payload:
+                        detail = payload["error"]
+                        if not isinstance(detail, str) or not detail.strip():
+                            detail = "unspecified server error"
+                        raise OllamaError(f"Ollama streaming error: {detail}")
+                    done = payload.get("done", False)
+                    if not isinstance(done, bool):
+                        raise OllamaError("Ollama stream returned an invalid completion marker")
+                    message = payload.get("message", {} if done else None)
                     if not isinstance(message, dict) or not isinstance(
                         message.get("content", ""), str
                     ):
                         raise OllamaError("Ollama stream returned an invalid message fragment")
-                    yield {
+                    response_model = payload.get("model", body["model"])
+                    if not isinstance(response_model, str):
+                        raise OllamaError("Ollama stream returned an invalid model")
+                    fragment = {
                         "content": message.get("content", ""),
-                        "done": bool(payload.get("done")),
-                        "model": payload.get("model", body["model"]),
+                        "done": done,
+                        "model": response_model,
                     }
+                    if done:
+                        terminal = fragment
+                        break
+                    yield fragment
+            if terminal is None:
+                raise OllamaError("Ollama stream ended before completion")
+            # Release the response before callers receive the terminal fragment.
+            yield terminal
         except httpx.ConnectError as exc:
-            raise OllamaError(
+            raise OllamaUnavailable(
                 f"Ollama is unavailable at {self.base_url}. Start Ollama and try again."
             ) from exc
         except httpx.TimeoutException as exc:
-            raise OllamaError("Ollama streaming response timed out") from exc
+            raise OllamaUnavailable("Ollama streaming response timed out") from exc
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise OllamaUnavailable("Ollama streaming connection was interrupted") from exc
+        except httpx.RequestError as exc:
+            raise OllamaError("Ollama streaming request failed") from exc
         except (httpx.HTTPStatusError, json.JSONDecodeError) as exc:
             raise OllamaError("Ollama streaming response was invalid") from exc
 

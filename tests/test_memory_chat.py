@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
+import httpx
 import pytest
 
 from jarvis.audit import AuditLog
@@ -10,6 +12,7 @@ from jarvis.config import Settings
 from jarvis.database import Database
 from jarvis.preferences import PreferencesService, PreferencesUpdate
 from jarvis.providers import OllamaError
+from jarvis.providers.llama_cpp import LlamaCppProvider
 from jarvis.services import MemoryService
 from jarvis.skills import SkillRegistry
 from jarvis.tools import ToolError
@@ -376,3 +379,80 @@ async def test_chat_narrows_coding_and_live_briefing_tools(
     briefing_tools = [schema["function"]["name"] for schema in provider.calls[1]["tools"]]
     assert coding_tools == ["list_directory"]
     assert briefing_tools == ["get_world_finance_news"]
+
+@pytest.mark.asyncio
+async def test_chat_llama_cpp_round_trip_preserves_same_function_call_ids(
+    settings: Settings, database: Database
+) -> None:
+    requests = []
+    titles = {"call-first": "First task", "call-second": "Second task"}
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": identifier,
+                        "type": "function",
+                        "function": {
+                            "name": "create_task",
+                            "arguments": json.dumps({"title": title}),
+                        },
+                    }
+                    for identifier, title in titles.items()
+                ],
+            }
+            reason = "tool_calls"
+        elif len(requests) == 2:
+            message = {"role": "assistant", "content": "Both tasks queued"}
+            reason = "stop"
+        else:
+            pytest.fail("Unexpected additional inference request")
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"index": 0, "message": message, "finish_reason": reason}],
+            },
+        )
+
+    provider = LlamaCppProvider("http://127.0.0.1:9931", "test-split", timeout_seconds=1)
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url=provider.base_url,
+        transport=httpx.MockTransport(respond),
+        trust_env=False,
+        follow_redirects=False,
+    )
+    tools = FakeChatTools()
+    try:
+        chat = make_chat(settings, database, provider, FakeChatMemory(), tools)
+        result = await chat.complete(
+            [{"role": "user", "content": "Track both tasks"}],
+            "safe_automation",
+        )
+    finally:
+        await provider.close()
+
+    assert result["message"] == "Both tasks queued"
+    assert len(requests) == 2
+    assert [call["name"] for call in tools.calls] == ["create_task", "create_task"]
+    assert [call["arguments"] for call in tools.calls] == [
+        {"title": title} for title in titles.values()
+    ]
+
+    history = requests[1]["messages"]
+    assistant = next(message for message in history if message.get("tool_calls"))
+    assert [call["id"] for call in assistant["tool_calls"]] == list(titles)
+    assert all(isinstance(call["function"]["arguments"], str) for call in assistant["tool_calls"])
+    results = [message for message in history if message["role"] == "tool"]
+    assert len(results) == 2
+    assert [message["tool_call_id"] for message in results] == list(titles)
+    for message in results:
+        outcome = json.loads(message["content"])
+        assert outcome["result"]["arguments"]["title"] == titles[message["tool_call_id"]]
+        assert "tool_name" not in message

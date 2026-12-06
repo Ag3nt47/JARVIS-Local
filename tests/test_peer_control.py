@@ -19,7 +19,6 @@ from jarvis.os_shell.peer_control import (
 )
 from jarvis.services import ApprovalService
 
-
 DIGEST = "a" * 64
 PEER_KEY_DIGEST = "b" * 64
 

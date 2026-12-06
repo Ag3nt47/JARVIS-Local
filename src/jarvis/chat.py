@@ -8,8 +8,9 @@ from typing import Any
 from .audit import AuditLog
 from .config import Settings
 from .orchestration import OrchestrationService
+from .os_shell.inference_router import ChatProvider
 from .preferences import PreferencesService
-from .providers import OllamaError, OllamaProvider
+from .providers import OllamaError
 from .services import MemoryService
 from .skills import SkillRegistry
 from .tools import ToolError, ToolRegistry
@@ -21,7 +22,7 @@ class ChatService:
     def __init__(
         self,
         settings: Settings,
-        provider: OllamaProvider,
+        provider: ChatProvider,
         skills: SkillRegistry,
         tools: ToolRegistry,
         audit: AuditLog,
@@ -224,7 +225,7 @@ class ChatService:
             selected_tools = tuple(name for name in selected_tools if name != "memory_search")
         schemas = self.tools.schemas_for(selected_tools) if use_tools else []
         tool_trace: list[dict[str, Any]] = []
-        selected_model = model or self.settings.ollama_chat_model
+        selected_model = model or self.settings.chat_model
 
         for round_number in range(self.settings.max_chat_tool_rounds + 1):
             if turn_id:
@@ -359,10 +360,13 @@ class ChatService:
                                 {"turn_id": turn_id, "session_id": turn["session_id"]}
                             )
                         return result
-                conversation.append(
-                    {
-                        "role": "tool",
-                        "content": json.dumps(outcome, ensure_ascii=False, default=str),
-                    }
-                )
+                tool_result = {
+                    "role": "tool",
+                    "tool_name": name,
+                    "content": json.dumps(outcome, ensure_ascii=False, default=str),
+                }
+                call_id = call.get("id")
+                if isinstance(call_id, str) and call_id.strip():
+                    tool_result["tool_call_id"] = call_id
+                conversation.append(tool_result)
         raise ToolError("The model exceeded the maximum number of tool rounds")

@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sys
 import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
 
+import anyio
 from fastapi import FastAPI, HTTPException, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, model_validator
+from starlette.types import Receive, Scope, Send
 
 from . import __version__
 from .angerona import AngeronaAdapter
@@ -27,6 +31,7 @@ from .angerona_control import (
 from .audit import AuditLog
 from .builtin_memory import DEFERRED_UPGRADES_MEMORY
 from .chat import ChatService
+from .chat_stream_cleanup import ChatStreamBusy, ChatStreamCleanup, ChatStreamLease
 from .communications import (
     DELIVERY_PROVIDERS,
     CommunicationRateLimitError,
@@ -53,7 +58,8 @@ from .federation_service import (
     FederationRequestStateError,
     FederationService,
 )
-from .orchestration import OrchestrationService, TurnCancelled
+from .orchestration import TERMINAL_STATES, OrchestrationService, TurnCancelled
+from .os_shell.inference_runtime import ChatInferenceRuntime
 from .phone_voice import (
     PhoneVoiceError,
     PhoneVoiceService,
@@ -365,12 +371,14 @@ class Services:
         self.angerona = AngeronaAdapter()
         self.angerona_control = AngeronaControlService()
         self.approvals = ApprovalService(self.database, self.audit, settings.approval_ttl_seconds)
+        self.inference = ChatInferenceRuntime(settings, self.provider)
         self.federation = FederationService.from_environment(
             settings,
             self.database,
             self.provider,
             self.approvals,
             self.audit,
+            chat_provider=self.inference.local,
         )
         self.tasks = TaskService(self.database, self.audit)
         self.projects = ProjectService(self.database, self.audit)
@@ -403,7 +411,7 @@ class Services:
         )
         self.chat = ChatService(
             settings,
-            self.provider,
+            self.inference.router,
             self.skills,
             self.tools,
             self.audit,
@@ -440,16 +448,150 @@ def _close_logging(logger: logging.Logger, handlers: list[logging.Handler]) -> N
         handler.close()
 
 
+_CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS = 1.0
+_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 2.0
+_SHUTDOWN_CANCEL_GRACE_SECONDS = 0.1
+
+
+async def _close_chat_stream(
+    upstream: AsyncGenerator[dict[str, Any], None],
+    pending: asyncio.Task[dict[str, Any]] | None,
+    lease: ChatStreamLease,
+) -> None:
+    with anyio.CancelScope(shield=True):
+        finished = await lease.close(
+            upstream, pending, timeout=_CHAT_STREAM_CLEANUP_TIMEOUT_SECONDS
+        )
+        if not finished:
+            raise TimeoutError("Chat stream cleanup timed out")
+
+
+class _ChatStreamingResponse(StreamingResponse):
+    """Close chat generation when sending headers or body fails."""
+
+    def __init__(
+        self,
+        content: AsyncGenerator[str, None],
+        *,
+        on_close: Callable[[], None],
+        lease: ChatStreamLease,
+        headers: dict[str, str],
+    ) -> None:
+        super().__init__(content, media_type="application/x-ndjson", headers=headers)
+        self._chat_content = content
+        self._chat_on_close = on_close
+        self._chat_lease = lease
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            self._chat_lease.bind_response()
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                # Record disconnects before waiting for provider cleanup.
+                self._chat_on_close()
+            finally:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await self._chat_content.aclose()
+                finally:
+                    self._chat_lease.response_finished()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create a fully isolated JARVIS application instance."""
     runtime_settings = settings or load_settings()
     app_logger = _new_app_logger()
     services = Services(runtime_settings, app_logger)
+    chat_stream_cleanup = ChatStreamCleanup()
+    chat_stream_database_open = True
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        nonlocal chat_stream_database_open
         handlers: list[logging.Handler] = []
         started = False
+        _shutdown_error: BaseException | None = None
+
+        async def _shutdown_step(close: Callable[[], Awaitable[None]], *, timeout: float) -> None:
+            nonlocal _shutdown_error
+
+            async def run_close() -> BaseException | None:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await close()
+                except BaseException as exc:  # noqa: BLE001
+                    # Keep failures inside the child until its owner retrieves them.
+                    return exc
+                return None
+
+            def consume_result(done: asyncio.Task[BaseException | None]) -> None:
+                if not done.cancelled():
+                    done.exception()
+
+            with anyio.CancelScope(shield=True):
+                loop = asyncio.get_running_loop()
+                task = asyncio.create_task(run_close())
+
+                async def wait_until(deadline: float) -> bool:
+                    nonlocal _shutdown_error
+                    while not task.done():
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            return False
+                        try:
+                            # Parent cancellation does not cancel the cleanup task.
+                            await asyncio.wait({task}, timeout=remaining)
+                        except asyncio.CancelledError as exc:
+                            if _shutdown_error is None:
+                                _shutdown_error = exc
+                    return True
+
+                if await wait_until(loop.time() + max(0.0, timeout)):
+                    failure = task.result()
+                    if failure is not None:
+                        raise failure
+                    return
+
+                failure = TimeoutError("Service cleanup deadline exceeded")
+                if _shutdown_error is None:
+                    _shutdown_error = failure
+                task.cancel()
+                await wait_until(loop.time() + _SHUTDOWN_CANCEL_GRACE_SECONDS)
+                if task.done():
+                    consume_result(task)
+                else:
+                    task.add_done_callback(consume_result)
+                raise failure
+
+        async def _shutdown_streams() -> None:
+            nonlocal _shutdown_error
+
+            async def run_shutdown() -> BaseException | None:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await chat_stream_cleanup.shutdown(
+                            timeout=_CHAT_STREAM_SHUTDOWN_TIMEOUT_SECONDS
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    return exc
+                return None
+
+            with anyio.CancelScope(shield=True):
+                task = asyncio.create_task(run_shutdown())
+                # The coordinator owns its deadline. Drain it completely before
+                # disabling database callbacks or closing the database.
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError as exc:
+                        if _shutdown_error is None:
+                            _shutdown_error = exc
+                failure = task.result()
+                if failure is not None:
+                    raise failure
+
         try:
             handlers = _configure_logging(runtime_settings, app_logger)
             services.audit.append(
@@ -459,16 +601,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             services.system_health.start()
             started = True
             yield
+        except BaseException as exc:  # noqa: BLE001
+            # Preserve the lifespan failure through cleanup.
+            _shutdown_error = exc
         finally:
-            await services.system_health.stop()
-            await services.scheduler.stop()
-            if started:
-                services.audit.append("system", "server.stopped", "server", {})
-            await services.communications.close()
-            await services.provider.close()
-            services.federation.close()
-            services.database.close()
-            _close_logging(app_logger, handlers)
+            # Attempt every cleanup, retaining cancellation and other failures.
+            # Re-raise the first failure after the remaining steps are attempted.
+            try:
+                try:
+                    await _shutdown_streams()
+                finally:
+                    chat_stream_database_open = False
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.system_health.stop,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.scheduler.stop,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                if started:
+                    services.audit.append("system", "server.stopped", "server", {})
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.communications.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.inference.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                await _shutdown_step(
+                    services.provider.close,
+                    timeout=_SERVICE_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                services.federation.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                services.database.close()
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            try:
+                _close_logging(app_logger, handlers)
+            except BaseException as exc:  # noqa: BLE001
+                if _shutdown_error is None:
+                    _shutdown_error = exc
+            if _shutdown_error is not None:
+                raise _shutdown_error
 
     app = FastAPI(
         title="JARVIS Local API",
@@ -477,6 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.services = services
+    app.state.chat_stream_cleanup = chat_stream_cleanup
     app.state.settings = runtime_settings
     app.state.logger = app_logger
     security_monitor = SecurityMonitor(runtime_settings, services.audit)
@@ -597,9 +807,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         ollama_ready = await services.provider.health()
+        chat_ready = await services.inference.health(ollama_ready=ollama_ready)
         return {
-            "status": "healthy" if ollama_ready else "degraded",
+            "status": "healthy" if ollama_ready and chat_ready else "degraded",
             "local_only": True,
+            "chat": {
+                "backend": runtime_settings.inference_backend,
+                "model": runtime_settings.chat_model,
+                "ready": chat_ready,
+            },
             "ollama": {
                 "ready": ollama_ready,
                 "base_url": runtime_settings.ollama_base_url,
@@ -616,8 +832,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def models() -> dict[str, Any]:
         return {
             "models": await services.provider.list_models(),
+            "models_provider": "ollama",
             "defaults": {
-                "chat": runtime_settings.ollama_chat_model,
+                "chat": runtime_settings.chat_model,
                 "embedding": runtime_settings.ollama_embed_model,
             },
         }
@@ -781,48 +998,136 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=409,
                 detail="Streaming tool execution is not enabled; use /api/chat for guarded actions",
             )
-        turn = services.orchestration.begin(
-            body.skill_id, session_id=body.session_id, channel=body.channel
-        )
-        services.orchestration.transition(turn["id"], "thinking")
-        conversation = [
-            {"role": "system", "content": services.skills.system_prompt(body.skill_id)},
-            *[message.model_dump() for message in body.messages],
-        ]
+        try:
+            lease = chat_stream_cleanup.reserve()
+        except ChatStreamBusy as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "1"},
+            ) from exc
+        try:
+            conversation = [
+                {"role": "system", "content": services.skills.system_prompt(body.skill_id)},
+                *[message.model_dump() for message in body.messages],
+            ]
+            turn = services.orchestration.begin(
+                body.skill_id, session_id=body.session_id, channel=body.channel
+            )
+            services.orchestration.transition(turn["id"], "thinking")
 
-        async def fragments():
-            collected: list[str] = []
-            try:
-                async for fragment in services.provider.stream_chat(conversation, model=body.model):
-                    services.orchestration.checkpoint(turn["id"])
-                    collected.append(fragment["content"])
-                    yield (
-                        json.dumps(
-                            {**fragment, "turn_id": turn["id"], "session_id": turn["session_id"]}
-                        )
-                        + "\n"
+            def _stream_checkpoint() -> None:
+                if not chat_stream_database_open:
+                    raise asyncio.CancelledError
+                services.orchestration.checkpoint(turn["id"])
+
+            def cancel_unfinished_stream() -> None:
+                if not chat_stream_database_open:
+                    return
+                current = services.orchestration.get(turn["id"], include_events=False)
+                if current is not None and current["state"] not in TERMINAL_STATES:
+                    services.orchestration.transition(
+                        turn["id"], "cancelled", event_type="turn.stream_disconnected"
                     )
-                result = {"message": "".join(collected), "streamed": True}
-                services.orchestration.transition(
-                    turn["id"], "speaking", event_type="turn.response_ready"
-                )
-                services.orchestration.transition(turn["id"], "completed", result=result)
-            except TurnCancelled:
-                yield json.dumps({"turn_id": turn["id"], "cancelled": True, "done": True}) + "\n"
-            except Exception as exc:  # noqa: BLE001 - stream must close with a safe terminal event
-                services.orchestration.transition(
-                    turn["id"], "failed", error_code=type(exc).__name__
-                )
-                yield (
-                    json.dumps({"turn_id": turn["id"], "error": "stream_failed", "done": True})
+
+            def encode(fragment: dict[str, Any]) -> str:
+                return (
+                    json.dumps(
+                        {**fragment, "turn_id": turn["id"], "session_id": turn["session_id"]}
+                    )
                     + "\n"
                 )
 
-        return StreamingResponse(
-            fragments(),
-            media_type="application/x-ndjson",
-            headers={"X-JARVIS-Turn-ID": turn["id"], "X-JARVIS-Session-ID": turn["session_id"]},
-        )
+            async def fragments() -> AsyncGenerator[str, None]:
+                collected: list[str] = []
+                terminal: dict[str, Any] | None = None
+                try:
+                    _stream_checkpoint()
+                    upstream = services.inference.router.stream_chat(
+                        conversation,
+                        model=body.model,
+                        close_before_terminal=False,
+                    )
+                    pending: asyncio.Task[dict[str, Any]] | None = None
+                    try:
+                        while True:
+                            _stream_checkpoint()
+                            pending = asyncio.create_task(anext(upstream))
+                            while True:
+                                ready, _ = await asyncio.wait({pending}, timeout=0.25)
+                                _stream_checkpoint()
+                                if ready:
+                                    break
+                            try:
+                                fragment = pending.result()
+                            except StopAsyncIteration:
+                                break
+                            finally:
+                                pending = None
+
+                            if terminal is not None:
+                                raise ValueError("Provider returned data after completion")
+                            collected.append(fragment["content"])
+                            if fragment.get("done"):
+                                terminal = fragment
+                                break
+                            else:
+                                yield encode(fragment)
+                    except (asyncio.CancelledError, GeneratorExit):
+                        cancel_unfinished_stream()
+                        raise
+                    finally:
+                        try:
+                            await _close_chat_stream(upstream, pending, lease)
+                        except Exception:
+                            if not chat_stream_database_open:
+                                raise asyncio.CancelledError
+                            current = services.orchestration.get(turn["id"], include_events=False)
+                            if current is None or current["state"] != "cancelled":
+                                raise
+
+                    _stream_checkpoint()
+                    if terminal is None:
+                        raise ValueError("Provider stream ended before completion")
+                    terminal_event = encode(terminal)
+                    result = {"message": "".join(collected), "streamed": True}
+                    services.orchestration.transition(
+                        turn["id"], "speaking", event_type="turn.response_ready"
+                    )
+                    services.orchestration.transition(turn["id"], "completed", result=result)
+                    yield terminal_event
+                except TurnCancelled:
+                    yield encode({"cancelled": True, "done": True})
+                except Exception as exc:  # noqa: BLE001 - emit a safe terminal event
+                    if not chat_stream_database_open:
+                        raise asyncio.CancelledError
+                    # A cancellation requested during cleanup takes precedence over its error.
+                    try:
+                        _stream_checkpoint()
+                    except TurnCancelled:
+                        yield encode({"cancelled": True, "done": True})
+                    else:
+                        current = services.orchestration.get(turn["id"], include_events=False)
+                        if current is not None and current["state"] == "cancelled":
+                            yield encode({"cancelled": True, "done": True})
+                        else:
+                            if current is not None and current["state"] not in TERMINAL_STATES:
+                                services.orchestration.transition(
+                                    turn["id"], "failed", error_code=type(exc).__name__
+                                )
+                            yield encode({"error": "stream_failed", "done": True})
+                finally:
+                    cancel_unfinished_stream()
+
+            return _ChatStreamingResponse(
+                fragments(),
+                on_close=cancel_unfinished_stream,
+                headers={"X-JARVIS-Turn-ID": turn["id"], "X-JARVIS-Session-ID": turn["session_id"]},
+                lease=lease,
+            )
+        except BaseException:
+            lease.response_finished()
+            raise
 
     @app.get("/api/skills")
     async def skills() -> dict[str, Any]:
