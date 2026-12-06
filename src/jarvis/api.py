@@ -60,6 +60,7 @@ from .federation_service import (
 )
 from .orchestration import TERMINAL_STATES, OrchestrationService, TurnCancelled
 from .os_shell.inference_runtime import ChatInferenceRuntime
+from .os_shell.peer_control import PeerEnrollmentResolver
 from .phone_voice import (
     PhoneVoiceError,
     PhoneVoiceService,
@@ -351,7 +352,14 @@ class AngeronaTacticSave(ApiModel):
 class Services:
     """Application dependency container."""
 
-    def __init__(self, settings: Settings, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        logger: logging.Logger | None = None,
+        *,
+        peer_enrollments: PeerEnrollmentResolver | None = None,
+        local_peer_id: str | None = None,
+    ) -> None:
         self.logger = logger or logging.getLogger("jarvis")
         self.settings = settings
         self.database = Database(settings.database_path)
@@ -371,7 +379,12 @@ class Services:
         self.angerona = AngeronaAdapter()
         self.angerona_control = AngeronaControlService()
         self.approvals = ApprovalService(self.database, self.audit, settings.approval_ttl_seconds)
-        self.inference = ChatInferenceRuntime(settings, self.provider)
+        self.inference = ChatInferenceRuntime(
+            settings,
+            self.provider,
+            peer_enrollments=peer_enrollments,
+            local_peer_id=local_peer_id,
+        )
         self.federation = FederationService.from_environment(
             settings,
             self.database,
@@ -499,11 +512,21 @@ class _ChatStreamingResponse(StreamingResponse):
                     self._chat_lease.response_finished()
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    peer_enrollments: PeerEnrollmentResolver | None = None,
+    local_peer_id: str | None = None,
+) -> FastAPI:
     """Create a fully isolated JARVIS application instance."""
     runtime_settings = settings or load_settings()
     app_logger = _new_app_logger()
-    services = Services(runtime_settings, app_logger)
+    services = Services(
+        runtime_settings,
+        app_logger,
+        peer_enrollments=peer_enrollments,
+        local_peer_id=local_peer_id,
+    )
     chat_stream_cleanup = ChatStreamCleanup()
     chat_stream_database_open = True
 
@@ -594,6 +617,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         try:
             handlers = _configure_logging(runtime_settings, app_logger)
+            await services.inference.refresh_enrollments()
             services.audit.append(
                 "system", "server.started", "server", {"host": runtime_settings.host}
             )
