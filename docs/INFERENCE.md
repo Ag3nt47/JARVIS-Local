@@ -2,9 +2,11 @@
 
 ## Integration status
 
-This change supplies whole-model chat routing, a loopback llama.cpp
-chat adapter and a signed federation chat client. Application configuration
-and service wiring remain unfinished.
+JARVIS supplies whole-model chat routing, a loopback llama.cpp chat adapter and
+a signed federation chat client. Application configuration and service wiring
+select Ollama or llama.cpp for chat, keep embeddings and model discovery on
+Ollama, report the selected backend independently in health responses, and
+close the owned llama.cpp client during application shutdown.
 
 The router selects a configured chat target. Explicit fallback occurs only
 on typed transport failures before a stream fragment is delivered.
@@ -13,7 +15,10 @@ and caller closure release the upstream stream.
 
 The llama.cpp adapter supports chat and streaming and preserves tool-call
 identity through ChatService, including repeated calls to the same function.
-The existing Ollama embedding path is unchanged.
+The existing Ollama embedding path is unchanged. A llama.cpp server owns model
+loading and any RPC layer allocation; JARVIS deliberately connects through its
+loopback HTTP interface instead of duplicating llama.cpp process or split-layer
+management.
 
 Implementation:
 - `src/jarvis/os_shell/inference_router.py`
@@ -40,13 +45,15 @@ and model must match exactly; model aliases require future explicit support.
 
 The capability supports text messages without tools. Its streaming interface
 returns one buffered terminal fragment carrying the reply and `buffered: true`.
-The server currently clips returned text to `max_tokens * 8` characters; it
-does not forward `max_tokens` or `temperature` as generation controls.
+Signed `max_tokens` and `temperature` limits reach the selected local backend
+without mutating shared provider defaults. Returned text retains a defensive
+size ceiling.
 
 Tests cover signatures through the real FastAPI endpoint in process, buffered
 content through the router, scope denial, revocation, response limits,
-cancellation and fallback boundaries. Network transport, deployed enrollment
-and cross-computer operation still require live verification.
+cancellation and fallback boundaries. Deployed enrollment and cross-computer
+operation remain separate from the provider's protocol tests; they do not
+weaken the default local-only route.
 
 ## Verified Windows baseline
 
@@ -84,15 +91,43 @@ Local evidence directory:
 It contains `summary.json` and `server.log`. Verbose logging was needed to
 capture the layer-allocation evidence in this trial.
 
-## Remaining verification
+## Cross-computer split acceptance
 
-Consilium task 52 remains in progress. It still requires:
-- Application configuration and service integration, coordinated with task 47.
-- Live authenticated peer transport and configured whole-model routing verification.
-- End-to-end chat through a llama.cpp backend using both enrolled computers,
-  with remote layer allocation and RPC execution evidence from both sides.
-- Failure, cancellation and cleanup checks for the integrated deployment.
-- Controlled comparisons before choosing a distributed execution policy.
+The physical Windows–Mac trial used llama.cpp b12681 at upstream commit
+`d141011c25781519123be51019441cd710260cb2`, a Llama 3 8B Q4_0 model, four CPU
+threads, flash attention disabled, and a 1 Gbps Ethernet link. Windows reached
+the Mac Metal RPC worker through an authenticated loopback tunnel. Logs on both
+computers confirmed the requested remote layer assignments and normal RPC
+shutdown; the Mac worker remained below memory pressure and did not add swap.
 
-The Windows baseline verifies local CPU/GPU execution. Cross-computer model
-execution through this adapter remains unverified.
+The controlled placement sweep kept Windows CPU layers first and GTX 1060
+layers 21–32, including output, fixed while moving consecutive intermediate
+layers to the Mac:
+
+| Placement | Prompt 128 tok/s | Generation 32 tok/s |
+| --- | ---: | ---: |
+| Windows only | 101.040187 | 5.737860 |
+| 1 Mac layer | 50.838052 | 5.242639 |
+| 3 Mac layers | 32.659708 | 4.877250 |
+| 6 Mac layers | 17.056548 | 4.613644 |
+
+Every physical split was slower than Windows-only inference and performance
+worsened monotonically as more layers crossed the host boundary. A separate
+buffer-matched Windows-local control used the same GTX allocation directly and
+through llama.cpp RPC: prompt throughput fell from 102.213469 to 10.026 tok/s
+and generation from 5.836124 to 4.755 tok/s. That control excluded Ethernet,
+TLS, and the Mac, showing that those components are not required for the
+dominant measured penalty.
+
+For this hardware and llama.cpp build, production policy is whole-model host
+placement. Cross-host layer splitting is accepted as a diagnostic capability,
+not an automatic route. Reconsider it only after an upstream RPC change, a
+different transport/backend, or a new buffer-matched benchmark demonstrates a
+benefit. JARVIS therefore keeps split ownership behind the loopback llama.cpp
+server boundary while its inference router selects complete local or enrolled
+peer models.
+
+The benchmark runner, machine-readable plans, validation rules, and retained
+artifact locations are documented in the Consilium repository's
+`docs/LLAMA_SPLIT_BENCHMARK_2026-12-05.md` and
+`docs/LLAMA_RPC_TRANSPORT_AUDIT_2026-12-05.md` reports.
