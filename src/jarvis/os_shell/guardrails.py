@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -90,16 +91,13 @@ class GuardrailBoundary:
             "approval": request,
         }
 
-    def execute_approval(
+    def _claim_approval(
         self,
         request_id: str,
         *,
         actor: str,
         confirmation_channel: str,
-        handler: Callable[[str, dict[str, Any]], dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Consume one pending approval, execute once, and persist its result."""
-
+    ) -> tuple[str, dict[str, Any]]:
         pending = self.approvals.get(request_id)
         if pending is None:
             raise GuardrailError("Approval request not found")
@@ -122,18 +120,17 @@ class GuardrailBoundary:
         claimed = self.approvals.claim_for_execution(request_id, actor)
         if claimed.get("arguments") != payload:
             raise GuardrailError("Claimed approval arguments changed")
-        try:
-            result = handler(action, arguments)
-            if not isinstance(result, dict):
-                raise GuardrailError("Action handler must return verification evidence")
-        except Exception as exc:
-            self.approvals.record_execution(
-                request_id,
-                succeeded=False,
-                actor=actor,
-                result={"error": str(exc), "error_type": type(exc).__name__},
-            )
-            raise
+        return action, arguments
+
+    def _finish_execution(
+        self,
+        request_id: str,
+        *,
+        action: str,
+        actor: str,
+        confirmation_channel: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
         self.approvals.record_execution(
             request_id,
             succeeded=True,
@@ -147,3 +144,65 @@ class GuardrailBoundary:
             {"approval_id": request_id, "confirmation_channel": confirmation_channel},
         )
         return result
+
+    def _fail_execution(self, request_id: str, *, actor: str, exc: BaseException) -> None:
+        self.approvals.record_execution(
+            request_id,
+            succeeded=False,
+            actor=actor,
+            result={"error": str(exc), "error_type": type(exc).__name__},
+        )
+
+    def execute_approval(
+        self,
+        request_id: str,
+        *,
+        actor: str,
+        confirmation_channel: str,
+        handler: Callable[[str, dict[str, Any]], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Consume one pending approval, execute once, and persist its result."""
+        action, arguments = self._claim_approval(
+            request_id, actor=actor, confirmation_channel=confirmation_channel
+        )
+        try:
+            result = handler(action, arguments)
+            if not isinstance(result, dict):
+                raise GuardrailError("Action handler must return verification evidence")
+        except (Exception, asyncio.CancelledError) as exc:
+            self._fail_execution(request_id, actor=actor, exc=exc)
+            raise
+        return self._finish_execution(
+            request_id,
+            action=action,
+            actor=actor,
+            confirmation_channel=confirmation_channel,
+            result=result,
+        )
+
+    async def execute_approval_async(
+        self,
+        request_id: str,
+        *,
+        actor: str,
+        confirmation_channel: str,
+        handler: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Async variant of execute_approval for async subsystem bridges."""
+        action, arguments = self._claim_approval(
+            request_id, actor=actor, confirmation_channel=confirmation_channel
+        )
+        try:
+            result = await handler(action, arguments)
+            if not isinstance(result, dict):
+                raise GuardrailError("Action handler must return verification evidence")
+        except (Exception, asyncio.CancelledError) as exc:
+            self._fail_execution(request_id, actor=actor, exc=exc)
+            raise
+        return self._finish_execution(
+            request_id,
+            action=action,
+            actor=actor,
+            confirmation_channel=confirmation_channel,
+            result=result,
+        )
