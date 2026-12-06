@@ -209,9 +209,7 @@ async def test_angerona_bridge_mcp_reconnects_backpressure_and_guarded_actions(
         await bridge.close()
 
 
-async def test_consilium_bridge_boundary_reconnect_and_approved_broadcast(
-    database, audit
-) -> None:
+async def test_consilium_bridge_boundary_reconnect_and_approved_broadcast(database, audit) -> None:
     # Disabled by default and rejects PeerLink port 8470 / peerlink URLs.
     disabled = ConsiliumBridge()
     assert (await disabled.status())["council_bar_enabled"] is False

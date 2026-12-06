@@ -188,10 +188,7 @@ class TieredMemoryStore:
         if item_id in self._hot_cache:
             _, old_size = self._hot_cache.pop(item_id)
             self._hot_cache_bytes -= old_size
-        if (
-            byte_size > self.policy.max_hot_cache_bytes
-            or self.policy.max_hot_cache_items < 1
-        ):
+        if byte_size > self.policy.max_hot_cache_bytes or self.policy.max_hot_cache_items < 1:
             return
         while self._hot_cache and (
             len(self._hot_cache) >= self.policy.max_hot_cache_items
@@ -267,8 +264,7 @@ class TieredMemoryStore:
         destination = self._resolve_archive(relative)
 
         payload_lines = [
-            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-            for record in records
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records
         ]
         compressed = gzip.compress("".join(payload_lines).encode("utf-8"), mtime=0)
         current_disk = self._cold_disk_bytes()

@@ -517,9 +517,7 @@ class _BaseHttpBridge:
         async def _consume_once() -> list[dict[str, Any]]:
             async with self.in_flight:
                 try:
-                    async with self._client.stream(
-                        "GET", path, headers=self._headers()
-                    ) as stream:
+                    async with self._client.stream("GET", path, headers=self._headers()) as stream:
                         if stream.status_code in {401, 403}:
                             raise BridgeApprovalError(f"{self.name} rejected stream authentication")
                         if stream.status_code == 429:
@@ -1053,9 +1051,7 @@ class CiceroBridge(_BaseHttpBridge):
             max_reconnect_cycles=max_reconnect_cycles,
         )
 
-    def preview_mutation(
-        self, operation: str, parameters: Mapping[str, Any]
-    ) -> dict[str, Any]:
+    def preview_mutation(self, operation: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
         if operation not in self.ALLOWED_MUTATIONS:
             raise BridgeApprovalError("Cicero mutation operation is outside the allowlist")
         validated = _validate_parameters(parameters)
