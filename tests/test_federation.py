@@ -16,6 +16,7 @@ from jarvis.federation import (
     FederationVerifier,
     FreshnessError,
     IdempotencyConflictError,
+    PeerControlRequest,
     PeerPublicKey,
     PublicKeyAllowlist,
     ReplayError,
@@ -119,6 +120,50 @@ def test_admin_model_accepts_only_fixed_proposal_actions() -> None:
                 },
             )
         )
+
+
+def test_peer_control_model_requires_a_stable_job_and_separates_operations() -> None:
+    submitted = parse_capability(
+        _body(
+            "control.job",
+            {
+                "operation": "submit",
+                "job_id": "peer-job-model-0001",
+                "plan": {
+                    "goal": "Build and verify a model",
+                    "target_computer": "windows.node",
+                    "workspace": "model-project",
+                    "steps": [],
+                },
+            },
+        )
+    )
+    assert isinstance(submitted.payload, PeerControlRequest)
+    assert submitted.payload.operation == "submit"
+    assert submitted.payload.plan is not None
+
+    status = parse_capability(
+        _body(
+            "control.job",
+            {"operation": "status", "job_id": "peer-job-model-0001"},
+        )
+    )
+    assert isinstance(status.payload, PeerControlRequest)
+    assert status.payload.plan is None
+
+    invalid = (
+        {"operation": "submit", "job_id": "peer-job-model-0001"},
+        {
+            "operation": "cancel",
+            "job_id": "peer-job-model-0001",
+            "plan": {"unexpected": True},
+        },
+        {"operation": "execute", "job_id": "peer-job-model-0001"},
+        {"operation": "status", "job_id": "short"},
+    )
+    for payload in invalid:
+        with pytest.raises(EnvelopeValidationError):
+            parse_capability(_body("control.job", payload))
 
 
 pytestmark_crypto = pytest.mark.skipif(

@@ -47,6 +47,7 @@ def _configure_environment(
                         "data.list",
                         "data.read",
                         "admin.request",
+                        "control.job",
                     ],
                 }
             ]
@@ -285,6 +286,112 @@ async def test_signed_capabilities_are_scoped_idempotent_and_admin_is_target_app
             assert "federation.admin.queued" in actions
             assert "federation.admin.approved_no_execution" in actions
             assert all("signature" not in json.dumps(entry) for entry in audit)
+
+
+@pytest.mark.asyncio
+async def test_signed_peer_job_routes_to_local_approval_status_and_stop(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private_key = Ed25519PrivateKey.generate()
+    _configure_environment(monkeypatch, private_key, settings.allowed_roots[0])
+    app = create_app(settings)
+    services = app.state.services
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 44004))
+    job_id = "peer-job-federated-0001"
+    submit_body = _body(
+        "control.job",
+        {
+            "operation": "submit",
+            "job_id": job_id,
+            "plan": {
+                "goal": "Build and verify a rendered preview",
+                "target_computer": "windows.node",
+                "workspace": "model-project",
+                "steps": [
+                    {
+                        "id": "verify-preview",
+                        "action": "verify.output",
+                        "adapter": "registered-adapter",
+                        "target": "blender",
+                        "parameters": {"probe_id": "render-exists"},
+                        "expected_evidence": ["render-proof"],
+                    }
+                ],
+            },
+        },
+    )
+
+    async with app.router.lifespan_context(app):  # noqa: SIM117
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            submitted = await client.post(
+                FEDERATION_ENDPOINT,
+                content=submit_body,
+                headers=_signed_headers(
+                    private_key,
+                    submit_body,
+                    nonce="nonce-peer-job-0001",
+                    request_id="request-peer-job-001",
+                ),
+            )
+            assert submitted.status_code == 200
+            submitted_job = submitted.json()["job"]
+            assert submitted_job["state"] == "awaiting_approval"
+            approval_id = submitted_job["approval_id"]
+            assert services.approvals.get(approval_id)["tool_name"] == "peer_control_job"
+
+            retry = await client.post(
+                FEDERATION_ENDPOINT,
+                content=submit_body,
+                headers=_signed_headers(
+                    private_key,
+                    submit_body,
+                    nonce="nonce-peer-job-0002",
+                    request_id="request-peer-job-001",
+                ),
+            )
+            assert retry.status_code == 200
+            assert retry.json()["idempotent"] is True
+            assert len(services.approvals.list()) == 1
+
+            approved = await client.post(
+                f"/api/approvals/{approval_id}/approve",
+                json={"actor": "target:local-user"},
+            )
+            assert approved.status_code == 200
+            assert approved.json()["outcome"]["status"] == "queued"
+
+            status_body = _body("control.job", {"operation": "status", "job_id": job_id})
+            status = await client.post(
+                FEDERATION_ENDPOINT,
+                content=status_body,
+                headers=_signed_headers(
+                    private_key,
+                    status_body,
+                    nonce="nonce-peer-job-0003",
+                    request_id="request-peer-job-002",
+                ),
+            )
+            assert status.status_code == 200
+            assert status.json()["job"]["state"] == "queued"
+
+            cancel_body = _body("control.job", {"operation": "cancel", "job_id": job_id})
+            cancelled = await client.post(
+                FEDERATION_ENDPOINT,
+                content=cancel_body,
+                headers=_signed_headers(
+                    private_key,
+                    cancel_body,
+                    nonce="nonce-peer-job-0004",
+                    request_id="request-peer-job-003",
+                ),
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json()["job"]["state"] == "cancelled"
+
+            actions = {entry["action"] for entry in services.audit.list(100)}
+            assert "peer_control.job.submitted" in actions
+            assert "peer_control.job.approved" in actions
+            assert "peer_control.job.stop_requested" in actions
 
 
 @pytest.mark.asyncio

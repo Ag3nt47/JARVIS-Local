@@ -24,7 +24,8 @@ This matrix separates the coherent architecture requirements in sections 1-9 of 
 | Project workspaces | Persistent metadata-only project service and expandable HUD cards | Create/list/update API tests, lifecycle enforcement, audit entries, and hover/focus/click access |
 | Background Globe companion | Retired | Desktop startup creates only the adaptive dashboard and clears an older saved enabled state; the legacy settings schema remains load-compatible |
 | mDNS discovery | Disabled adapter boundary | No unsolicited network advertising in baseline |
-| Signed device federation | Authentication and typed capability core | Ed25519 envelopes, key scopes/revocation, freshness, replay, idempotency, and strict data/admin models |
+| Signed device federation | Authentication and typed capability core | Ed25519 envelopes, key scopes/revocation, freshness, replay, idempotency, and strict data/admin/control models |
+| Paired-computer jobs | Typed, resumable target-side queue | Per-capability local policy, exact-plan idempotency, approval binding, target checks, verified evidence, restart pause, and operator stop tests; platform adapters remain separately registered |
 | Tailscale Mac/phone transport | Prepared, not paired on this workstation | Settings expose real prerequisite state; requires Tailscale and target JARVIS deployment |
 | Mac compute/data/admin | Typed requests; live target pending | Fixed compute/data schemas and mandatory target-local approval; no remote shell |
 | Angerona active defense | Authenticated read-only MCP observer | Eight-tool allowlist; no process killing, adapter isolation, or unsupported external action capability |

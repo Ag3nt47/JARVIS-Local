@@ -52,6 +52,7 @@ from .federation import (
 from .federation_service import (
     FEDERATION_ADMIN_APPROVAL_TOOL,
     FEDERATION_ENVELOPE_HEADER,
+    PEER_CONTROL_APPROVAL_TOOL,
     FederationCapabilityError,
     FederationDisabledError,
     FederationRequestStateError,
@@ -1385,6 +1386,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request = services.approvals.get(request_id)
         if request is not None and request.get("tool_name") == FEDERATION_ADMIN_APPROVAL_TOOL:
             outcome = services.federation.approve_admin_proposal(request_id, body.actor)
+        elif request is not None and request.get("tool_name") == PEER_CONTROL_APPROVAL_TOOL:
+            outcome = services.federation.approve_peer_control_job(request_id, body.actor)
         else:
             outcome = await services.tools.execute_approval(request_id, body.actor)
         turn = services.orchestration.resume_approval(request_id, outcome, succeeded=True)
