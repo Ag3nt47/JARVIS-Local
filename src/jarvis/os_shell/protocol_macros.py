@@ -18,6 +18,7 @@ from .maintenance import (
     DEFAULT_CLEANUP_PATTERNS,
     DEFAULT_MAX_ENTRIES,
     DEFAULT_MAX_TOTAL_BYTES,
+    CleanupPartialRollback,
     MaintenanceCancelled,
     MaintenanceService,
     WorkspaceManager,
@@ -36,6 +37,18 @@ class MacroError(RuntimeError):
 
 class MacroCancelled(MacroError):
     """Raised when a protocol macro preview or run is cancelled and rolled back."""
+
+
+def _partial_cleanup(exc: BaseException) -> CleanupPartialRollback | None:
+    """Find a retained partial cleanup batch anywhere in an exception chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, CleanupPartialRollback):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 StepHandler = Callable[[str, dict[str, Any], threading.Event | None], dict[str, Any]]
@@ -473,6 +486,25 @@ class ProtocolMacroEngine:
         )
         return run
 
+    def _record_partial_step(self, run: MacroRun, step: MacroStep, exc: BaseException) -> None:
+        """Keep a failed step's retained quarantine batch reachable by rollback_run."""
+        partial = _partial_cleanup(exc)
+        if partial is None:
+            return
+        result = copy.deepcopy(partial.evidence)
+        result.setdefault("batch_id", partial.batch_id)
+        result["partial"] = True
+        run.completed_steps.append(
+            MacroStepRecord(
+                step_id=step.step_id,
+                action=step.action,
+                tier=int(step.tier),
+                # Files are still quarantined, so this step must stay reversible.
+                reversible=True,
+                result=result,
+            )
+        )
+
     def _rollback_completed(
         self,
         run: MacroRun,
@@ -588,9 +620,11 @@ class ProtocolMacroEngine:
                 if not isinstance(result, dict):
                     raise MacroError(f"Step '{step.step_id}' did not return verification evidence")
             except (MacroCancelled, MaintenanceCancelled) as exc:
+                self._record_partial_step(run, step, exc)
                 abort_and_rollback("step_cancelled", exc, cancelled=True)
                 raise MacroCancelled(str(exc), evidence=run.evidence()) from exc
             except Exception as exc:
+                self._record_partial_step(run, step, exc)
                 abort_and_rollback(type(exc).__name__, exc, cancelled=False)
                 raise MacroError(
                     f"Macro step '{step.step_id}' failed: {exc}",

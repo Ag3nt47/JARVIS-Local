@@ -35,6 +35,19 @@ class MaintenanceCancelled(MaintenanceError):
     """Raised when a maintenance preview, apply, or workspace action is cancelled."""
 
 
+class CleanupPartialRollback(MaintenanceError):
+    """Cleanup failed and its rollback left files in quarantine as a recoverable batch."""
+
+    def __init__(self, message: str, *, batch_id: str, evidence: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.batch_id = batch_id
+        self.evidence = evidence
+
+
+class CleanupCancelledPartial(CleanupPartialRollback, MaintenanceCancelled):
+    """Cleanup was cancelled and its rollback left files in quarantine."""
+
+
 class _QuarantineUnlinkError(MaintenanceError):
     """Raised when rollback copied and verified the target, but unlinking quarantine failed."""
 
@@ -730,10 +743,12 @@ class MaintenanceService:
                 if cancel_event is not None and cancel_event.is_set():
                     _restored, rollback_errors = rollback_partial("cancelled")
                     if rollback_errors:
-                        raise MaintenanceCancelled(
-                            f"Cleanup execution was cancelled; partial rollback retained as "
+                        raise CleanupCancelledPartial(
+                            batch_id=batch_id,
+                            evidence=self._partial_batch_evidence(batch_id),
+                            message=f"Cleanup execution was cancelled; partial rollback retained as "
                             f"batch {batch_id} ({len(rollback_errors)} error(s): "
-                            f"{rollback_errors[0]})"
+                            f"{rollback_errors[0]})",
                         )
                     raise MaintenanceCancelled("Cleanup execution was cancelled and rolled back")
 
@@ -778,9 +793,11 @@ class MaintenanceService:
         except Exception as exc:
             _restored, rollback_errors = rollback_partial(type(exc).__name__)
             if rollback_errors:
-                raise MaintenanceError(
-                    f"{exc}; partial rollback retained as batch {batch_id} "
-                    f"({len(rollback_errors)} error(s): {rollback_errors[0]})"
+                raise CleanupPartialRollback(
+                    batch_id=batch_id,
+                    evidence=self._partial_batch_evidence(batch_id),
+                    message=f"{exc}; partial rollback retained as batch {batch_id} "
+                    f"({len(rollback_errors)} error(s): {rollback_errors[0]})",
                 ) from exc
             if isinstance(exc, MaintenanceError):
                 raise
@@ -814,6 +831,11 @@ class MaintenanceService:
             },
         )
         return batch
+
+    def _partial_batch_evidence(self, batch_id: str) -> dict[str, Any]:
+        with self._lock:
+            batch = self._batches.get(batch_id)
+            return batch.evidence() if batch is not None else {"batch_id": batch_id}
 
     def rollback_cleanup(
         self,

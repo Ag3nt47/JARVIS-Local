@@ -366,3 +366,79 @@ def test_macro_completed_partial_rollback_recovers_after_cleanup_obstruction_cle
     assert first.read_bytes() == b"original-a"
     assert second.read_bytes() == b"original-b"
     assert audit.verify()["valid"] is True
+
+
+def test_macro_failed_cleanup_keeps_partial_batch_recoverable(
+    settings, database, audit, monkeypatch
+) -> None:
+    import jarvis.os_shell.maintenance as maintenance_module
+
+    workspace = settings.allowed_roots[0]
+    project_dir = workspace / "partial-repo"
+    project_dir.mkdir()
+    (project_dir / "a.tmp").write_bytes(b"original-a")
+    (project_dir / "b.tmp").write_bytes(b"original-b")
+    originals = {p.name: p.read_bytes() for p in project_dir.iterdir()}
+
+    boundary, maintenance, _workspaces, handlers, rollbacks, _opened, _closed = _setup_stack(
+        settings, database, audit
+    )
+    engine = ProtocolMacroEngine(boundary, audit, handlers=handlers, rollback_handlers=rollbacks)
+    plan = maintenance.preview_cleanup(project_dir, patterns=("*.tmp",))
+    macro = ProtocolMacro(
+        macro_id="partial-macro",
+        name="Partial cleanup failure",
+        steps=(
+            MacroStep(
+                step_id="clean",
+                action="cleanup.apply",
+                arguments={"plan_id": plan.plan_id, "plan_sha256": plan.plan_sha256},
+                reversible=True,
+            ),
+        ),
+    )
+
+    real_move = maintenance_module._move_to_quarantine
+    moved_sources = []
+
+    def move_then_block(source, destination):
+        if moved_sources:
+            raise OSError("simulated quarantine move failure")
+        real_move(source, destination)
+        moved_sources.append(source)
+        # Occupy the original path so the partial rollback cannot restore it.
+        source.write_bytes(b"blocker")
+
+    actions = []
+    real_append = audit.append
+
+    def recording_append(actor, action, *args, **kwargs):
+        actions.append(action)
+        return real_append(actor, action, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance_module, "_move_to_quarantine", move_then_block)
+    monkeypatch.setattr(audit, "append", recording_append)
+
+    run = engine.prepare_run(macro, actor="assistant")
+    with pytest.raises(MacroError, match="failed") as caught:
+        engine.execute_run(run.run_id, actor="human", confirmation_channel="hud")
+
+    # The retained batch stays reachable, and the immediate retry does not double-log.
+    assert caught.value.evidence["status"] == "rollback_partial"
+    state = engine.get_run(run.run_id)
+    assert state is not None and state.status == "rollback_partial"
+    assert [record.step_id for record in state.completed_steps] == ["clean"]
+    assert state.completed_steps[0].reversible is True
+    assert state.completed_steps[0].result["partial"] is True
+    assert state.completed_steps[0].result["status"] == "rollback_partial"
+    assert actions.count("os_shell.cleanup_aborted") == 1
+    blocked = moved_sources[0]
+    assert blocked.read_bytes() == b"blocker"
+
+    monkeypatch.undo()
+    blocked.unlink()
+    recovered = engine.rollback_run(run.run_id, actor="human", reason="retry_undo")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["rollback_errors"] == []
+    assert {p.name: p.read_bytes() for p in project_dir.iterdir()} == originals
+    assert audit.verify()["valid"] is True
