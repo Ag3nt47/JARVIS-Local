@@ -132,3 +132,45 @@ def test_disabling_hides_a_visible_shell() -> None:
     h.shell.tick()
     assert h.shell.set_enabled(False).mode is ShellMode.OFF
     assert h.shell.visible is False
+
+
+def test_hide_failure_during_fullscreen_fails_and_retries() -> None:
+    h = Harness()
+    h.shell.tick()
+    h.hide_error = RuntimeError("stuck")
+    h.state["value"] = BUSY
+    status = h.shell.tick()
+    assert status.mode is ShellMode.FAILED
+    assert "RuntimeError" in status.reason
+    assert h.shell.visible is True
+    assert h.shell.tick().mode is ShellMode.FAILED
+    assert h.hides == 2
+    h.hide_error = None
+    assert h.shell.tick().mode is ShellMode.PAUSED
+    assert h.shell.visible is False
+
+
+def test_hide_failure_when_disabling_fails_and_retries() -> None:
+    h = Harness()
+    h.shell.tick()
+    h.hide_error = RuntimeError("stuck")
+    assert h.shell.set_enabled(False).mode is ShellMode.FAILED
+    assert h.shell.visible is True
+    h.hide_error = None
+    assert h.shell.tick().mode is ShellMode.OFF
+    assert h.shell.visible is False
+
+
+def test_unexpected_result_with_hide_failure_retries_without_reshowing() -> None:
+    h = Harness()
+    h.result = Result("full_app_fallback", "no alpha")
+    h.hide_error = RuntimeError("stuck")
+    assert h.shell.tick().mode is ShellMode.FAILED
+    assert h.shell.visible is True
+    assert h.shell.tick().mode is ShellMode.FAILED
+    assert h.shows == 1
+    assert h.hides == 2
+    h.hide_error = None
+    assert h.shell.tick().mode is ShellMode.FAILED
+    assert h.shell.visible is False
+    assert h.shows == 1
