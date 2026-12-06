@@ -285,4 +285,84 @@ def test_macro_rollback_continues_past_individual_rollback_error(settings, datab
     assert caught.value.evidence["rolled_back_steps"] == ["s1"]
     assert len(caught.value.evidence["rollback_errors"]) == 1
     assert events == ["run:1", "run:2", "rb:1"]
+
+    # Retry from rollback_partial runs only the failed step (s2) and skips already-rolled-back s1.
+    def recover_rotate(_action, _result, _actor, _reason):
+        events.append("rb:2")
+        return {"rb": 2}
+
+    engine._rollback_handlers["wallpaper.rotate"] = recover_rotate
+    recovered = engine.rollback_run(run.run_id, actor="human", reason="retry")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["rolled_back_steps"] == ["s1", "s2"]
+    assert recovered["rollback_errors"] == []
+    assert events == ["run:1", "run:2", "rb:1", "rb:2"]
+    assert audit.verify()["valid"] is True
+
+
+def test_macro_completed_partial_rollback_recovers_after_cleanup_obstruction_cleared(
+    settings, database, audit
+) -> None:
+    workspace = settings.allowed_roots[0]
+    project_dir = workspace / "recover-repo"
+    project_dir.mkdir()
+    first = project_dir / "a.tmp"
+    second = project_dir / "b.tmp"
+    first.write_bytes(b"original-a")
+    second.write_bytes(b"original-b")
+
+    boundary, maintenance, workspaces, handlers, rollbacks, _opened, closed = _setup_stack(
+        settings, database, audit
+    )
+    engine = ProtocolMacroEngine(
+        boundary,
+        audit,
+        handlers=handlers,
+        rollback_handlers=rollbacks,
+    )
+
+    plan = maintenance.preview_cleanup(project_dir, patterns=("*.tmp",))
+    macro = ProtocolMacro(
+        macro_id="recover-macro",
+        name="Recover partial rollback",
+        steps=(
+            MacroStep(
+                step_id="clean",
+                action="cleanup.apply",
+                arguments={"plan_id": plan.plan_id, "plan_sha256": plan.plan_sha256},
+                reversible=True,
+            ),
+            MacroStep(
+                step_id="open",
+                action="workspace.open",
+                arguments={"workspace": str(project_dir), "label": "Recover"},
+                reversible=True,
+            ),
+        ),
+    )
+
+    run = engine.prepare_run(macro, actor="assistant")
+    engine.execute_run(run.run_id, actor="human", confirmation_channel="hud")
+
+    # Occupy a.tmp so cleanup rollback partially fails after workspace.open closes.
+    first.write_bytes(b"blocker")
+    with pytest.raises(MacroError, match="rollback had 1 error") as caught:
+        engine.rollback_run(run.run_id, actor="human", reason="undo")
+
+    assert caught.value.evidence["status"] == "rollback_partial"
+    assert caught.value.evidence["rolled_back_steps"] == ["open"]
+    assert len(closed) == 1
+    assert workspaces.list_sessions()[0].status == "closed"
+    assert second.read_bytes() == b"original-b"
+    assert first.read_bytes() == b"blocker"
+
+    # Remove blocker and retry; open is skipped (not closed twice) and a.tmp is restored.
+    first.unlink()
+    recovered = engine.rollback_run(run.run_id, actor="human", reason="retry_undo")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["rolled_back_steps"] == ["open", "clean"]
+    assert recovered["rollback_errors"] == []
+    assert len(closed) == 1
+    assert first.read_bytes() == b"original-a"
+    assert second.read_bytes() == b"original-b"
     assert audit.verify()["valid"] is True

@@ -247,6 +247,77 @@ def test_cleanup_rejects_expired_plan_and_occupied_rollback(settings, database, 
     with pytest.raises(MaintenanceError, match="error"):
         service.rollback_cleanup(batch.batch_id, actor="human")
     assert target.read_bytes() == b"replacement-created-later"
+    assert batch.status == "rollback_partial"
+    assert batch.quarantine_dir.is_dir()
+
+    # Removing the obstruction allows rollback_cleanup to converge cleanly.
+    target.unlink()
+    recovered = service.rollback_cleanup(batch.batch_id, actor="human", reason="retry_after_clear")
+    assert recovered["status"] == "rolled_back"
+    assert target.read_bytes() == b"stale"
+    assert not batch.quarantine_dir.exists()
+    assert audit.verify()["valid"] is True
+
+
+def test_cleanup_partial_abort_preserves_quarantine_and_recovers_on_retry(
+    settings, database, audit
+) -> None:
+    workspace = settings.allowed_roots[0]
+    first = workspace / "1.tmp"
+    second = workspace / "2.tmp"
+    third = workspace / "3.tmp"
+    first.write_bytes(b"original-one")
+    second.write_bytes(b"original-two")
+    third.write_bytes(b"original-three")
+
+    _boundary, service = _make_maintenance(settings, database, audit)
+    plan = service.preview_cleanup(workspace, patterns=("*.tmp",))
+    request = service.request_cleanup_apply(plan.plan_id)
+
+    from jarvis.os_shell import maintenance as maintenance_module
+
+    original_move = maintenance_module._move_to_quarantine
+    moved_calls = 0
+
+    def move_then_obstruct(source: Path, destination: Path) -> None:
+        nonlocal moved_calls
+        original_move(source, destination)
+        moved_calls += 1
+        if moved_calls == 2:
+            # Occupy 1.tmp and mutate 3.tmp so TOCTOU aborts after 2 files moved.
+            first.write_bytes(b"obstruction")
+            third.write_bytes(b"changed-before-apply")
+
+    try:
+        maintenance_module._move_to_quarantine = move_then_obstruct
+        with pytest.raises(MaintenanceError, match="changed since cleanup preview"):
+            service.apply_cleanup_approval(
+                request["approval"]["id"],
+                actor="human",
+                confirmation_channel="hud",
+            )
+    finally:
+        maintenance_module._move_to_quarantine = original_move
+
+    # 2.tmp rolled back; 1.tmp could not overwrite obstruction so its quarantine batch is retained.
+    assert second.read_bytes() == b"original-two"
+    assert first.read_bytes() == b"obstruction"
+    batches = service.list_batches()
+    assert len(batches) == 1
+    partial_batch = batches[0]
+    assert partial_batch.status == "rollback_partial"
+    assert partial_batch.quarantine_dir.is_dir()
+    assert (partial_batch.quarantine_dir / "1.tmp").read_bytes() == b"original-one"
+
+    # Removing the obstruction lets rollback_cleanup skip 2.tmp and restore 1.tmp.
+    first.unlink()
+    recovered = service.rollback_cleanup(partial_batch.batch_id, actor="human", reason="retry")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["restored_count"] == 1
+    assert recovered["total_restored_count"] == 2
+    assert first.read_bytes() == b"original-one"
+    assert second.read_bytes() == b"original-two"
+    assert not partial_batch.quarantine_dir.exists()
     assert audit.verify()["valid"] is True
 
 

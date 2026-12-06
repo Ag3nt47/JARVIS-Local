@@ -247,6 +247,7 @@ class CleanupBatch:
     status: str
     applied_at: datetime
     rolled_back_at: datetime | None = None
+    restored_paths: set[str] = field(default_factory=set)
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -257,6 +258,7 @@ class CleanupBatch:
             "quarantine_dir": str(self.quarantine_dir),
             "moved_count": len(self.items),
             "moved_bytes": self.moved_bytes,
+            "restored_count": len(self.restored_paths),
             "status": self.status,
             "applied_at": self.applied_at.isoformat(),
             "rolled_back_at": self.rolled_back_at.isoformat() if self.rolled_back_at else None,
@@ -571,10 +573,13 @@ class MaintenanceService:
         items: Sequence[QuarantinedItem],
         *,
         matching_root: Path,
+        restored_paths: set[str] | None = None,
     ) -> tuple[int, list[str]]:
         restored = 0
         errors: list[str] = []
         for item in reversed(items):
+            if restored_paths is not None and item.relative_path in restored_paths:
+                continue
             try:
                 if not _no_symlink_components(item.original_path.parent, matching_root):
                     raise MaintenanceError(
@@ -593,6 +598,8 @@ class MaintenanceService:
                         f"Quarantined file digest mismatch for {item.relative_path}"
                     )
                 _restore_from_quarantine(item.quarantine_path, item.original_path)
+                if restored_paths is not None:
+                    restored_paths.add(item.relative_path)
                 restored += 1
             except Exception as exc:  # noqa: BLE001 - continue restoring remaining entries
                 errors.append(f"{item.relative_path}: {exc}")
@@ -623,8 +630,33 @@ class MaintenanceService:
         moved_bytes = 0
 
         def rollback_partial(reason: str) -> tuple[int, list[str]]:
-            restored, errors = self._rollback_items(moved, matching_root=plan.matching_root)
-            shutil.rmtree(quarantine_dir, ignore_errors=True)
+            restored_paths: set[str] = set()
+            restored, errors = self._rollback_items(
+                moved,
+                matching_root=plan.matching_root,
+                restored_paths=restored_paths,
+            )
+            if not errors:
+                shutil.rmtree(quarantine_dir, ignore_errors=True)
+            else:
+                now = self._clock()
+                partial_batch = CleanupBatch(
+                    batch_id=batch_id,
+                    plan_id=plan.plan_id,
+                    plan_sha256=plan.plan_sha256,
+                    root=plan.root,
+                    matching_root=plan.matching_root,
+                    quarantine_dir=quarantine_dir,
+                    items=tuple(moved),
+                    moved_bytes=moved_bytes,
+                    status="rollback_partial",
+                    applied_at=now,
+                    rolled_back_at=now,
+                    restored_paths=restored_paths,
+                )
+                with self._lock:
+                    self._applied_plans.add(plan.plan_id)
+                    self._batches[batch_id] = partial_batch
             self.audit.append(
                 actor,
                 "os_shell.cleanup_aborted",
@@ -634,6 +666,7 @@ class MaintenanceService:
                     "reason": reason,
                     "restored_count": restored,
                     "rollback_errors": errors,
+                    "quarantine_retained": bool(errors),
                 },
             )
             return restored, errors
@@ -641,7 +674,13 @@ class MaintenanceService:
         try:
             for candidate in plan.candidates:
                 if cancel_event is not None and cancel_event.is_set():
-                    rollback_partial("cancelled")
+                    _restored, rollback_errors = rollback_partial("cancelled")
+                    if rollback_errors:
+                        raise MaintenanceCancelled(
+                            f"Cleanup execution was cancelled; partial rollback retained as "
+                            f"batch {batch_id} ({len(rollback_errors)} error(s): "
+                            f"{rollback_errors[0]})"
+                        )
                     raise MaintenanceCancelled("Cleanup execution was cancelled and rolled back")
 
                 source = plan.root / candidate.relative_path
@@ -683,7 +722,12 @@ class MaintenanceService:
         except MaintenanceCancelled:
             raise
         except Exception as exc:
-            rollback_partial(type(exc).__name__)
+            _restored, rollback_errors = rollback_partial(type(exc).__name__)
+            if rollback_errors:
+                raise MaintenanceError(
+                    f"{exc}; partial rollback retained as batch {batch_id} "
+                    f"({len(rollback_errors)} error(s): {rollback_errors[0]})"
+                ) from exc
             if isinstance(exc, MaintenanceError):
                 raise
             raise MaintenanceError(f"Cleanup execution failed and rolled back: {exc}") from exc
@@ -734,9 +778,15 @@ class MaintenanceService:
             if batch.status not in {"applied", "rollback_partial"}:
                 raise MaintenanceError(f"Cleanup batch cannot be rolled back from {batch.status}")
 
-        restored, errors = self._rollback_items(batch.items, matching_root=batch.matching_root)
-        batch.rolled_back_at = self._clock()
-        batch.status = "rolled_back" if not errors else "rollback_partial"
+        restored, errors = self._rollback_items(
+            batch.items,
+            matching_root=batch.matching_root,
+            restored_paths=batch.restored_paths,
+        )
+        with self._lock:
+            batch.rolled_back_at = self._clock()
+            batch.status = "rolled_back" if not errors else "rollback_partial"
+            total_restored = len(batch.restored_paths)
         if not errors:
             shutil.rmtree(batch.quarantine_dir, ignore_errors=True)
 
@@ -746,6 +796,7 @@ class MaintenanceService:
             "reason": reason,
             "status": batch.status,
             "restored_count": restored,
+            "total_restored_count": total_restored,
             "errors": errors,
         }
         self.audit.append(

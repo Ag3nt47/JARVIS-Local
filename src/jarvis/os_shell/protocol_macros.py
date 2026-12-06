@@ -480,10 +480,11 @@ class ProtocolMacroEngine:
         actor: str,
         reason: str,
     ) -> tuple[list[str], list[str]]:
+        already_rolled_back = set(run.rolled_back_steps)
         rolled_back: list[str] = []
         errors: list[str] = []
         for record in reversed(run.completed_steps):
-            if not record.reversible:
+            if not record.reversible or record.step_id in already_rolled_back:
                 continue
             handler = self._rollback_handlers.get(record.action)
             if handler is None:
@@ -494,10 +495,11 @@ class ProtocolMacroEngine:
             try:
                 handler(record.action, copy.deepcopy(record.result), actor, reason)
                 rolled_back.append(record.step_id)
+                already_rolled_back.add(record.step_id)
             except Exception as exc:  # noqa: BLE001 - continue reversing remaining completed steps
                 errors.append(f"{record.step_id}: {exc}")
         run.rolled_back_steps.extend(rolled_back)
-        run.rollback_errors.extend(errors)
+        run.rollback_errors = errors
         return rolled_back, errors
 
     def execute_run(
@@ -647,13 +649,17 @@ class ProtocolMacroEngine:
                 raise MacroError("Macro run was not found")
             if run.status in {"rolled_back", "cancelled"}:
                 raise MacroError(f"Macro run is already {run.status}")
-            if run.status != "completed":
-                raise MacroError(f"Only completed macro runs can be rolled back (got {run.status})")
+            if run.status not in {"completed", "rollback_partial"}:
+                raise MacroError(
+                    f"Only completed or partially rolled back macro runs can be rolled back "
+                    f"(got {run.status})"
+                )
 
         rolled_back, errors = self._rollback_completed(run, actor=actor, reason=reason)
-        run.status = "rolled_back" if not errors else "rollback_partial"
-        run.finished_at = self._clock()
-        evidence = run.evidence()
+        with self._lock:
+            run.status = "rolled_back" if not errors else "rollback_partial"
+            run.finished_at = self._clock()
+            evidence = run.evidence()
         self.audit.append(
             actor,
             "os_shell.macro_rolled_back",
