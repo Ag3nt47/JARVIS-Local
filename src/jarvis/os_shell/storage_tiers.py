@@ -56,7 +56,7 @@ def _validate_embedding(embedding: Sequence[float] | None) -> list[float]:
     result: list[float] = []
     for value in embedding:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError("Embedding values must be numeric")
+            raise TypeError("Embedding values must be numeric")
         number = float(value)
         if not math.isfinite(number):
             raise ValueError("Embedding values must be finite")

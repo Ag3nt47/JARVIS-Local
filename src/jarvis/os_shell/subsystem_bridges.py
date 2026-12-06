@@ -12,7 +12,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Self, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -82,7 +82,7 @@ def _validate_parameters(
     parameters: Mapping[str, Any], *, max_bytes: int = 16_384
 ) -> dict[str, Any]:
     if not isinstance(parameters, Mapping):
-        raise ValueError("parameters must be a JSON object")
+        raise TypeError("parameters must be a JSON object")
     normalized = dict(parameters)
     if _contains_secret_field(normalized):
         raise BridgeApprovalError("Bridge payloads must not include credential or secret fields")
@@ -319,8 +319,7 @@ class BoundedEventBuffer:
                 self.dropped += 1
             self._queue.append(payload)
             self.enqueued += 1
-            if len(self._queue) > self.high_water_mark:
-                self.high_water_mark = len(self._queue)
+            self.high_water_mark = max(self.high_water_mark, len(self._queue))
 
     def pop(self) -> dict[str, Any] | None:
         with self._lock:
@@ -362,16 +361,15 @@ class InFlightLimiter:
         self.rejected = 0
         self.completed = 0
 
-    async def __aenter__(self) -> InFlightLimiter:
+    async def __aenter__(self) -> Self:
         if self.active >= self.max_in_flight:
             self.rejected += 1
             raise BridgeBackpressureError("Bridge in-flight request limit reached")
         self.active += 1
-        if self.active > self.peak:
-            self.peak = self.active
+        self.peak = max(self.peak, self.active)
         return self
 
-    async def __aexit__(self, *_args: Any) -> None:
+    async def __aexit__(self, *_args: object) -> None:
         self.active = max(0, self.active - 1)
         self.completed += 1
 
