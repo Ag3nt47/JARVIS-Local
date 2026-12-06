@@ -66,7 +66,10 @@ action; receiving a briefing never opens a browser automatically.
   heartbeat metadata, and unauthenticated model discovery never grant authorization. See
   `PEER_ENROLLMENT.md`.
 - Timestamps, nonces, and request IDs enforce freshness, replay rejection, and idempotency.
-- Only `compute.chat`, `compute.embed`, `data.list`, `data.read`, and `admin.request` exist. There is no remote shell scope.
+- Only `compute.chat`, `compute.embed`, `data.list`, `data.read`, `admin.request`, and
+  `control.job` exist. `control.job` accepts bounded typed plans, requires target-local policy
+  review, and exposes no remote shell, executable path, command-line, coordinate-click, or script
+  source primitive.
 - Data paths must remain inside explicitly shared roots.
 - An admin request can only enter the target's approval queue. A remote peer cannot approve it.
 

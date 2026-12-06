@@ -203,6 +203,12 @@ class BlockingRunner(FakeRunner):
         self.released.set()
 
 
+class MalformedRunner(FakeRunner):
+    async def execute(self, context, selected_step):
+        self.calls.append((context, selected_step))
+        return {"verified": True}
+
+
 def service(database, audit, *, gate=None, runner=None) -> PeerControlService:
     approvals = ApprovalService(database, audit, ttl_seconds=300)
     return PeerControlService(
@@ -290,6 +296,42 @@ async def test_default_policy_waits_for_local_approval_then_verifies_every_step(
 
     approval_id = submitted["approval_id"]
     assert approval_id
+    approval = peer.approvals.get(approval_id)
+    stored = peer.store.raw("macbook.peer", "peer-job-trex-0001")
+    assert stored is not None
+    assert approval["arguments"]["plan_sha256"] == peer.store.plan(stored).digest
+    assert approval["arguments"]["goal"] == "Create and verify a T rex model"
+    assert approval["arguments"]["steps"] == [
+        {
+            "id": "open",
+            "action": "application.open",
+            "adapter": "registered-adapter",
+            "target": "blender",
+            "elevated": False,
+        },
+        {
+            "id": "text",
+            "action": "application.text",
+            "adapter": "registered-adapter",
+            "target": "blender",
+            "elevated": False,
+        },
+        {
+            "id": "install",
+            "action": "software.install",
+            "adapter": "registered-adapter",
+            "target": "blender",
+            "elevated": False,
+        },
+        {
+            "id": "verify",
+            "action": "verify.output",
+            "adapter": "registered-adapter",
+            "target": "blender",
+            "elevated": False,
+        },
+    ]
+    assert "Create a verified T rex mesh" not in json.dumps(approval["arguments"])
     assert peer.approve(approval_id, "local-owner") == {
         "status": "queued",
         "accepted": True,
@@ -432,6 +474,24 @@ async def test_target_change_and_artifact_mismatch_fail_closed(database, audit) 
         assert failed["state"] == JobState.FAILED
         assert failed["step_index"] == 0
         assert failed["error_code"] == error_code
+
+
+@pytest.mark.asyncio
+async def test_malformed_runner_result_fails_closed(database, audit) -> None:
+    peer = service(database, audit, gate=SavedGrantGate(), runner=MalformedRunner())
+    peer.submit(
+        peer_id="macbook.peer",
+        request_id="request-peer-malformed-0001",
+        job_id="peer-job-malformed-0001",
+        plan=PeerControlPlan.from_mapping(plan(step("verify", "verify.output"))),
+    )
+
+    failed = await peer.run("macbook.peer", "peer-job-malformed-0001", actor="jarvis")
+
+    assert failed["state"] == JobState.FAILED
+    assert failed["step_index"] == 0
+    assert failed["error_code"] == "adapter_failed"
+    assert failed["result"] == {"error_type": "TypeError"}
 
 
 @pytest.mark.asyncio

@@ -966,9 +966,21 @@ class PeerControlService:
                         "peer_id": peer_id,
                         "job_id": job_id,
                         "request_id": request_id,
+                        "plan_sha256": plan.digest,
+                        "goal": plan.goal,
                         "target_computer": plan.target_computer,
                         "required_capabilities": list(plan.required_capabilities),
                         "step_count": len(plan.steps),
+                        "steps": [
+                            {
+                                "id": step.id,
+                                "action": step.action,
+                                "adapter": step.adapter,
+                                "target": step.target,
+                                "elevated": step.elevated,
+                            }
+                            for step in plan.steps
+                        ],
                     },
                     "A paired-computer job requires approval on this target",
                 )
@@ -1122,6 +1134,8 @@ class PeerControlService:
             )
             try:
                 execution = await self.runner.execute(context, step)
+                if not isinstance(execution, StepExecution):
+                    raise TypeError("peer-control runner must return StepExecution")
             except PhysicalTakeover:
                 await self.runner.stop(peer_id, job_id)
                 self.store.interrupt(

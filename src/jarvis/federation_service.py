@@ -225,7 +225,7 @@ class FederationResultStore:
 
 
 class FederationService:
-    """Authenticate and dispatch the five fixed federation capabilities."""
+    """Authenticate and dispatch the fixed federation capabilities."""
 
     def __init__(
         self,
