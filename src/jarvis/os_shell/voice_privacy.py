@@ -11,6 +11,7 @@ Importing this module opens no audio or camera devices and spawns no workers.
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
 import io
 import itertools
@@ -1821,19 +1822,32 @@ _PLAYBACK_JOIN_SECONDS = 2.0
 _MCI_START_SECONDS = 2.0
 
 
+@functools.cache
+def _winmm():
+    """Load winmm once and declare mciSendStringW's signature."""
+    import ctypes
+    from ctypes import wintypes
+
+    winmm = ctypes.WinDLL("winmm")
+    winmm.mciSendStringW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.UINT,
+        wintypes.HANDLE,
+    ]
+    winmm.mciSendStringW.restype = wintypes.DWORD
+    return winmm
+
+
 def _mci(command: str) -> str:
     """Send one MCI command string from the calling thread and return its reply."""
     if sys.platform != "win32":
         raise VoiceAdapterUnavailableError("MCI playback is only available on Windows")
     import ctypes
-    from ctypes import wintypes
 
-    winmm = ctypes.WinDLL("winmm")
-    send = winmm.mciSendStringW
-    send.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.UINT, wintypes.HANDLE]
-    send.restype = wintypes.DWORD
+    winmm = _winmm()
     reply = ctypes.create_unicode_buffer(256)
-    code = send(command, reply, len(reply), None)
+    code = winmm.mciSendStringW(command, reply, len(reply), None)
     if code:
         message = ctypes.create_unicode_buffer(256)
         winmm.mciGetErrorStringW(code, message, len(message))
