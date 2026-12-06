@@ -37,6 +37,7 @@ from .federation import (
     verify_capability_request,
 )
 from .providers import OllamaError, OllamaProvider
+from .providers.generation_options import GenerationOptions
 from .services import ApprovalService
 
 if TYPE_CHECKING:
@@ -466,9 +467,14 @@ class FederationService:
                 ],
                 model=payload.model,
                 tools=None,
+                options=GenerationOptions(
+                    max_tokens=payload.max_tokens,
+                    temperature=payload.temperature,
+                ),
             )
             message = result.get("message", {})
             content = str(message.get("content", ""))
+            # Defensive text-size ceiling; the backend enforces tokens.
             content = content[: payload.max_tokens * 8]
             return {
                 "status": "completed",

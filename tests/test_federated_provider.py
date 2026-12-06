@@ -29,6 +29,7 @@ from jarvis.os_shell.inference_router import (
 )
 from jarvis.providers import federated as federated_module
 from jarvis.providers.federated import FederatedProvider
+from jarvis.providers.generation_options import GenerationOptions
 from jarvis.providers.ollama import OllamaError, OllamaUnavailable
 
 MODEL = "llama3:latest"
@@ -582,8 +583,8 @@ async def test_signed_router_against_real_federation_endpoint(
     backend_calls = []
     endpoint = "https://127.0.0.1"
 
-    async def backend_chat(messages, *, model=None, tools=None):
-        backend_calls.append((messages, model, tools))
+    async def backend_chat(messages, *, model=None, tools=None, options=None):
+        backend_calls.append((messages, model, tools, options.max_tokens, options.temperature))
         return {
             "model": "llama3" if outcome == "unconfigured_alias" else model,
             "message": {"role": "assistant", "content": "signed reply"},
@@ -644,7 +645,10 @@ async def test_signed_router_against_real_federation_endpoint(
 
         try:
             if outcome == "completed":
-                reply = await router.chat(MESSAGES)
+                reply = await router.chat(
+                    MESSAGES,
+                    options=GenerationOptions(max_tokens=73, temperature=0.65),
+                )
                 assert reply["message"]["content"] == "signed reply"
                 assert reply["model"] == MODEL
                 assert reply["buffered"] is True
@@ -659,13 +663,22 @@ async def test_signed_router_against_real_federation_endpoint(
                 expected_error = (
                     "HTTP 403" if outcome == "denied_scope" else "response identity or status"
                 )
-                for operation in (lambda: router.chat(MESSAGES), collect_stream):
+                for operation in (
+                    lambda: router.chat(
+                        MESSAGES,
+                        options=GenerationOptions(max_tokens=73, temperature=0.65),
+                    ),
+                    collect_stream,
+                ):
                     with pytest.raises(OllamaError, match=expected_error) as caught:
                         await operation()
                     assert not isinstance(caught.value, OllamaUnavailable)
             assert local.calls == 0
             expected_calls = 0 if outcome == "denied_scope" else 2
-            assert backend_calls == [(MESSAGES, MODEL, None)] * expected_calls
+            expected_options = [(73, 0.65), (1024, 0.2)] if expected_calls else []
+            assert backend_calls == [
+                (MESSAGES, MODEL, None, *limits) for limits in expected_options
+            ]
         finally:
             await provider.close()
 

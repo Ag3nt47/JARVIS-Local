@@ -123,7 +123,7 @@ async def test_signed_capabilities_are_scoped_idempotent_and_admin_is_target_app
     services = app.state.services
     calls = 0
 
-    async def chat(messages, *, model=None, tools=None):
+    async def chat(messages, *, model=None, tools=None, options=None):
         nonlocal calls
         calls += 1
         assert tools is None

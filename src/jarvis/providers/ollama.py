@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from .generation_options import GenerationOptions
+
 
 class OllamaError(RuntimeError):
     """A normalized Ollama availability or response error."""
@@ -87,6 +89,7 @@ class OllamaProvider:
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]:
         """Complete a non-streaming chat using optional native Ollama tools.
 
@@ -100,10 +103,14 @@ class OllamaProvider:
             "messages": list(messages),
             "stream": False,
             "options": {
-                "temperature": self.temperature,
+                "temperature": self.temperature
+                if options is None or options.temperature is None
+                else options.temperature,
                 "num_ctx": self.context_window,
             },
         }
+        if options is not None and options.max_tokens is not None:
+            body["options"]["num_predict"] = options.max_tokens
         if selected_model.casefold().startswith("qwen3"):
             # Keep ordinary answers thoughtful, but make bounded tool routing responsive.
             # Ollama supports Qwen3 tool calls with thinking explicitly disabled.

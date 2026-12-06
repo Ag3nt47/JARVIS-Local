@@ -16,6 +16,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ..providers.generation_options import GenerationOptions
 from ..providers.ollama import OllamaError, OllamaUnavailable
 
 
@@ -42,6 +43,7 @@ class ChatProvider(Protocol):
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]: ...
 
     def stream_chat(
@@ -165,13 +167,17 @@ class InferenceRouter:
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
         route: InferenceRoute | None = None,
     ) -> dict[str, Any]:
         selected, candidates = self._resolve(model, route)
         last_error: OllamaUnavailable | None = None
+        request_options: dict[str, Any] = {} if options is None else {"options": options}
         for target, provider in candidates:
             try:
-                payload = await provider.chat(messages, model=selected, tools=tools)
+                payload = await provider.chat(
+                    messages, model=selected, tools=tools, **request_options
+                )
             except OllamaUnavailable as exc:
                 last_error = exc
                 continue

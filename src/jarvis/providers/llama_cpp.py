@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from .generation_options import GenerationOptions
 from .ollama import OllamaError, OllamaUnavailable
 
 _MAX_EVENT_CHARS = 1_048_576
@@ -287,6 +288,7 @@ class LlamaCppProvider:
         *,
         streaming: bool,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]:
         selected = self.chat_model if model is None else model
         if not isinstance(selected, str) or not selected.strip():
@@ -296,8 +298,12 @@ class LlamaCppProvider:
             "messages": _wire_messages(messages),
             "stream": streaming,
             "n": 1,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "temperature": self.temperature
+            if options is None or options.temperature is None
+            else options.temperature,
+            "max_tokens": self.max_tokens
+            if options is None or options.max_tokens is None
+            else options.max_tokens,
         }
         if tools:
             body["tools"] = list(tools)
@@ -309,8 +315,9 @@ class LlamaCppProvider:
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]:
-        body = self._body(messages, model, streaming=False, tools=tools)
+        body = self._body(messages, model, streaming=False, tools=tools, options=options)
         response = None
         try:
             request = self._client.build_request("POST", "/v1/chat/completions", json=body)

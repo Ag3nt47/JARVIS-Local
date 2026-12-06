@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 
 from ..federation import FederationError, parse_capability, sign_request
+from .generation_options import GenerationOptions
 from .ollama import OllamaError, OllamaUnavailable
 
 _PATH = "/api/federation/v1/capabilities"
@@ -162,7 +163,13 @@ class FederatedProvider:
         if permitted is not True:
             raise OllamaError("Peer inference is not currently authorized")
 
-    def _body(self, messages: Sequence[dict[str, Any]], model: str) -> bytes:
+    def _body(
+        self,
+        messages: Sequence[dict[str, Any]],
+        model: str,
+        *,
+        options: GenerationOptions | None = None,
+    ) -> bytes:
         try:
             if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence):
                 raise TypeError("Messages must be a sequence")
@@ -171,8 +178,12 @@ class FederatedProvider:
                 "payload": {
                     "model": model,
                     "messages": list(messages),
-                    "max_tokens": self._max_tokens,
-                    "temperature": self._temperature,
+                    "max_tokens": self._max_tokens
+                    if options is None or options.max_tokens is None
+                    else options.max_tokens,
+                    "temperature": self._temperature
+                    if options is None or options.temperature is None
+                    else options.temperature,
                 },
             }
             raw = json.dumps(
@@ -227,12 +238,13 @@ class FederatedProvider:
         *,
         model: str | None = None,
         tools: Sequence[dict[str, Any]] | None = None,
+        options: GenerationOptions | None = None,
     ) -> dict[str, Any]:
         if tools is not None and tools != [] and tools != ():
             raise OllamaError("Federated compute.chat does not support tools")
         self._require_authorized()
         selected = self.model if model is None else model
-        raw = self._body(messages, selected)
+        raw = self._body(messages, selected, options=options)
         request_id = uuid.uuid4().hex
         try:
             envelope = sign_request(
