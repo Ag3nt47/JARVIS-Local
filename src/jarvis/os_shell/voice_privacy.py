@@ -2412,6 +2412,8 @@ class LocalVoiceSession:
         return self._playback_cancel.is_set() or self.sensors.is_killed(SensorKind.SPEAKER)
 
     def _playback_rate(self) -> int:
+        if getattr(self._tts, "available", False) is not True:
+            raise VoiceAdapterUnavailableError("No local TTS engine is installed")
         rate = getattr(self._tts, "output_sample_rate_hz", None)
         if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
             raise VoicePrivacyError("TTS engine does not report its output sample rate")
