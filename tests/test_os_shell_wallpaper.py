@@ -18,18 +18,26 @@ class FakePlayer:
         self.hang = hang
         self.terminated = False
         self.killed = False
+        self.survive_kill = False
+        self.terminate_error: Exception | None = None
+        self.kill_error: Exception | None = None
 
     def poll(self) -> int | None:
         return self.code
 
     def terminate(self) -> None:
+        if self.terminate_error is not None:
+            raise self.terminate_error
         self.terminated = True
         if not self.hang:
             self.code = 0
 
     def kill(self) -> None:
+        if self.kill_error is not None:
+            raise self.kill_error
         self.killed = True
-        self.code = -9
+        if not self.survive_kill:
+            self.code = -9
 
     def wait(self, timeout: float | None = None) -> int:
         if self.code is None:
@@ -172,3 +180,38 @@ def test_hung_player_is_killed_on_stop(tmp_path: Path) -> None:
 def test_negative_restart_limit_is_rejected() -> None:
     with pytest.raises(ValueError):
         BeltConfig(max_restarts=-1)
+
+
+def test_termination_failure_keeps_handle_and_blocks_relaunch(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    assert h.belt.tick().mode is BeltMode.VIDEO
+    player = h.players[0]
+    player.terminate_error = OSError("denied")
+    player.kill_error = OSError("denied")
+    h.state["value"] = BUSY
+    assert h.belt.tick().mode is BeltMode.BLOCKED
+    h.state["value"] = CLEAR
+    for _ in range(3):
+        assert h.belt.tick().mode is BeltMode.BLOCKED
+    assert len(h.calls) == 1
+    player.terminate_error = None
+    player.kill_error = None
+    player.code = 0
+    assert h.belt.tick().mode is BeltMode.PAUSED
+    assert h.belt.tick().mode is BeltMode.VIDEO
+    assert len(h.calls) == 2
+
+
+def test_player_alive_after_kill_is_not_forgotten(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.hang = True
+    h.belt.tick()
+    player = h.players[0]
+    player.survive_kill = True
+    assert h.belt.stop().mode is BeltMode.BLOCKED
+    assert player.terminated is True
+    assert player.killed is True
+    assert h.belt.tick().mode is BeltMode.BLOCKED
+    assert len(h.calls) == 1
+    player.survive_kill = False
+    assert h.belt.stop().mode is BeltMode.OFF
