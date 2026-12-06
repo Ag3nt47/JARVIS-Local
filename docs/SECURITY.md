@@ -62,6 +62,9 @@ action; receiving a briefing never opens a browser automatically.
 - Tailscale is the private transport boundary; direct public-Internet exposure is denied.
 - Every federation request has a canonical Ed25519 signature covering identity, request metadata, and exact body digest.
 - Public keys are allowlisted with fixed scopes and explicit revocation.
+- Outbound peer inference uses immutable authenticated enrollment snapshots; preference URLs,
+  heartbeat metadata, and unauthenticated model discovery never grant authorization. See
+  `PEER_ENROLLMENT.md`.
 - Timestamps, nonces, and request IDs enforce freshness, replay rejection, and idempotency.
 - Only `compute.chat`, `compute.embed`, `data.list`, `data.read`, and `admin.request` exist. There is no remote shell scope.
 - Data paths must remain inside explicitly shared roots.

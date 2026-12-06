@@ -294,7 +294,14 @@ def sign_request(
 
 
 CAPABILITY_SCOPES = frozenset(
-    {"compute.chat", "compute.embed", "data.list", "data.read", "admin.request"}
+    {
+        "compute.chat",
+        "compute.embed",
+        "data.list",
+        "data.read",
+        "admin.request",
+        "control.job",
+    }
 )
 
 
@@ -829,8 +836,51 @@ class AdminRequest:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class PeerControlRequest:
+    """Typed job submission, status, or cancellation request for a paired node.
+
+    The nested plan is validated by :mod:`jarvis.os_shell.peer_control` after the
+    Ed25519 identity and fixed ``control.job`` scope have been verified.  Status
+    and cancellation never accept a replacement plan.
+    """
+
+    scope: ClassVar[str] = "control.job"
+    operation: str
+    job_id: str
+    plan: Mapping[str, Any] | None = None
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> PeerControlRequest:
+        item = _strict_object(
+            value,
+            allowed={"operation", "job_id", "plan"},
+            required={"operation", "job_id"},
+            label=cls.scope,
+        )
+        operation = item["operation"]
+        if operation not in {"submit", "status", "cancel"}:
+            raise EnvelopeValidationError("operation must be submit, status, or cancel")
+        plan = item.get("plan")
+        if operation == "submit":
+            if not isinstance(plan, Mapping):
+                raise EnvelopeValidationError("submit requires a peer-control plan object")
+        elif "plan" in item:
+            raise EnvelopeValidationError("status and cancel do not accept a plan")
+        return cls(
+            operation=operation,
+            job_id=_validate_token(item["job_id"], "job_id"),
+            plan=plan,
+        )
+
+
 CapabilityPayload: TypeAlias = (
-    ComputeChatRequest | ComputeEmbedRequest | DataListRequest | DataReadRequest | AdminRequest
+    ComputeChatRequest
+    | ComputeEmbedRequest
+    | DataListRequest
+    | DataReadRequest
+    | AdminRequest
+    | PeerControlRequest
 )
 
 _CAPABILITY_MODELS: dict[str, type[Any]] = {
@@ -839,6 +889,7 @@ _CAPABILITY_MODELS: dict[str, type[Any]] = {
     DataListRequest.scope: DataListRequest,
     DataReadRequest.scope: DataReadRequest,
     AdminRequest.scope: AdminRequest,
+    PeerControlRequest.scope: PeerControlRequest,
 }
 
 
@@ -851,7 +902,7 @@ class ParsedCapability:
 
 
 def parse_capability(raw_body: bytes) -> ParsedCapability:
-    """Parse strict UTF-8 JSON into one of the five fixed capability models."""
+    """Parse strict UTF-8 JSON into one of the fixed capability models."""
 
     sha256_body(raw_body)  # Enforce the shared body-size ceiling before JSON parsing.
     try:
@@ -911,6 +962,7 @@ __all__ = [
     "FreshnessError",
     "IdempotencyConflictError",
     "ParsedCapability",
+    "PeerControlRequest",
     "PeerPublicKey",
     "PublicKeyAllowlist",
     "ReplayError",

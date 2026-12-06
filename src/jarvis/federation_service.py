@@ -29,12 +29,21 @@ from .federation import (
     DataReadRequest,
     FederationVerifier,
     ParsedCapability,
+    PeerControlRequest,
     PeerPublicKey,
     PublicKeyAllowlist,
     SignedRequestEnvelope,
     SQLiteReplayStore,
     VerifiedRequest,
     verify_capability_request,
+)
+from .os_shell.peer_control import (
+    PEER_CONTROL_APPROVAL_TOOL,
+    PeerControlConflict,
+    PeerControlDenied,
+    PeerControlError,
+    PeerControlService,
+    PeerControlUnavailable,
 )
 from .providers import OllamaError, OllamaProvider
 from .services import ApprovalService
@@ -228,6 +237,7 @@ class FederationService:
         named_roots: dict[str, Path],
         replay_store: SQLiteReplayStore | None,
         result_store: FederationResultStore | None,
+        peer_control: PeerControlService | None,
         provider: OllamaProvider,
         approvals: ApprovalService,
         audit: AuditLog,
@@ -241,6 +251,7 @@ class FederationService:
         self.named_roots = named_roots
         self.replay_store = replay_store
         self.result_store = result_store
+        self.peer_control = peer_control
         self.provider = provider
         self.approvals = approvals
         self.audit = audit
@@ -267,6 +278,7 @@ class FederationService:
                 named_roots={},
                 replay_store=None,
                 result_store=None,
+                peer_control=None,
                 provider=provider,
                 approvals=approvals,
                 audit=audit,
@@ -280,6 +292,7 @@ class FederationService:
             replay_store = SQLiteReplayStore(settings.data_dir / "federation-replay.sqlite3")
             verifier = FederationVerifier(PublicKeyAllowlist(keys), replay_store)
             result_store = FederationResultStore(database)
+            peer_control = PeerControlService(database, approvals, audit)
         except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
             if replay_store is not None:
                 replay_store.close()
@@ -291,6 +304,7 @@ class FederationService:
                 named_roots={},
                 replay_store=None,
                 result_store=None,
+                peer_control=None,
                 provider=provider,
                 approvals=approvals,
                 audit=audit,
@@ -305,6 +319,7 @@ class FederationService:
             named_roots=roots,
             replay_store=replay_store,
             result_store=result_store,
+            peer_control=peer_control,
             provider=provider,
             approvals=approvals,
             audit=audit,
@@ -325,6 +340,7 @@ class FederationService:
             "transport_exposed": False,
             "peer_key_count": len(active_keys),
             "scopes": scopes,
+            "peer_control_available": self.peer_control is not None,
             "named_roots": sorted(self.named_roots),
             "configuration": "invalid" if self.configuration_error else "valid",
             "configuration_error": self.configuration_error,
@@ -482,7 +498,49 @@ class FederationService:
             return self._read_data(identity, payload)
         if isinstance(payload, AdminRequest):
             return self._queue_admin(identity, payload)
+        if isinstance(payload, PeerControlRequest):
+            return await self._peer_control(identity, payload)
         raise FederationCapabilityError("unsupported federation capability")
+
+    async def _peer_control(
+        self, identity: VerifiedRequest, payload: PeerControlRequest
+    ) -> dict[str, Any]:
+        if self.peer_control is None:
+            raise FederationCapabilityError(
+                "peer-control service is unavailable", status_code=503
+            )
+        try:
+            response = await self.peer_control.handle(
+                peer_id=identity.peer_id,
+                request_id=identity.request_id,
+                request=payload,
+            )
+        except PeerControlDenied as exc:
+            raise FederationCapabilityError(
+                "target-local policy denied the peer-control job", status_code=403
+            ) from exc
+        except PeerControlConflict as exc:
+            raise FederationCapabilityError(
+                "peer-control job state conflicts with this request", status_code=409
+            ) from exc
+        except PeerControlUnavailable as exc:
+            raise FederationCapabilityError(
+                "peer-control adapter is unavailable", status_code=503
+            ) from exc
+        except KeyError as exc:
+            raise FederationCapabilityError(
+                "peer-control job was not found", status_code=404
+            ) from exc
+        except (PeerControlError, TypeError, ValueError) as exc:
+            raise FederationCapabilityError(
+                "peer-control request was rejected safely", status_code=400
+            ) from exc
+        return {
+            "status": response["state"],
+            "capability": PeerControlRequest.scope,
+            "request_id": identity.request_id,
+            "job": response,
+        }
 
     def _resolve_data_path(self, root_name: str, relative_path: str) -> tuple[Path, Path]:
         root = self.named_roots.get(root_name)
@@ -628,11 +686,19 @@ class FederationService:
         )
         return result
 
+    def approve_peer_control_job(self, request_id: str, actor: str) -> dict[str, Any]:
+        """Consume one target-local job approval without starting work inline."""
+
+        if self.peer_control is None:
+            raise FederationRequestStateError("peer-control service is unavailable")
+        return self.peer_control.approve(request_id, actor)
+
 
 __all__ = [
     "FEDERATION_ADMIN_APPROVAL_TOOL",
     "FEDERATION_ENDPOINT",
     "FEDERATION_ENVELOPE_HEADER",
+    "PEER_CONTROL_APPROVAL_TOOL",
     "FederationCapabilityError",
     "FederationConfigurationError",
     "FederationDisabledError",
