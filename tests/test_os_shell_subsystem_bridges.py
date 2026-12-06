@@ -427,3 +427,94 @@ async def test_cicero_bridge_tier2_guardrail_approvals_backpressure_and_reconnec
         assert audit.verify()["valid"] is True
     finally:
         await registry.close()
+
+
+async def test_bridge_mutations_record_audit_and_block_replay_on_cancellation(
+    database, audit
+) -> None:
+    approvals = ApprovalService(database, audit)
+    guardrails = GuardrailBoundary(approvals, audit)
+
+    mutation_started = asyncio.Event()
+    mutation_gate = asyncio.Event()
+    broadcast_started = asyncio.Event()
+    broadcast_gate = asyncio.Event()
+
+    async def cicero_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/mutations":
+            mutation_started.set()
+            await mutation_gate.wait()
+            return httpx.Response(200, json={"applied": True})
+        raise AssertionError(f"Unexpected path {request.url.path}")
+
+    async def consilium_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/integration/broadcast":
+            broadcast_started.set()
+            await broadcast_gate.wait()
+            return httpx.Response(200, json={"delivered": True})
+        raise AssertionError(f"Unexpected path {request.url.path}")
+
+    cicero = CiceroBridge(
+        base_url="http://127.0.0.1:8790",
+        token=TOKEN,
+        enabled=True,
+        guardrails=guardrails,
+        transport=httpx.MockTransport(cicero_handler),
+    )
+    consilium = ConsiliumBridge(
+        base_url="http://127.0.0.1:8788",
+        token=TOKEN,
+        enabled=True,
+        approvals=approvals,
+        audit=audit,
+        transport=httpx.MockTransport(consilium_handler),
+    )
+    try:
+        cicero_req = cicero.request_live_mutation("toggle_rule", {"rule_id": "r1", "enabled": True})
+        cicero_id = cicero_req["approval"]["id"]
+        cicero_task = asyncio.create_task(
+            cicero.execute_live_mutation(cicero_id, actor="human", confirmation_channel="hud")
+        )
+        await mutation_started.wait()
+        cicero_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cicero_task
+
+        cicero_record = approvals.get(cicero_id)
+        assert cicero_record is not None
+        assert cicero_record["status"] == "failed"
+        assert cicero_record["result"]["error_type"] == "CancelledError"
+        assert cicero.in_flight.active == 0
+        with pytest.raises(ValueError, match="already failed"):
+            await cicero.execute_live_mutation(cicero_id, actor="human", confirmation_channel="hud")
+
+        consilium_req = consilium.request_broadcast("conv-cancel", "Cancelled broadcast")
+        consilium_id = consilium_req["approval"]["id"]
+        consilium_task = asyncio.create_task(
+            consilium.execute_broadcast(consilium_id, actor="human", confirmation_channel="voice")
+        )
+        await broadcast_started.wait()
+        consilium_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consilium_task
+
+        consilium_record = approvals.get(consilium_id)
+        assert consilium_record is not None
+        assert consilium_record["status"] == "failed"
+        assert consilium_record["result"]["error_type"] == "CancelledError"
+        assert consilium.in_flight.active == 0
+        with pytest.raises(ValueError, match="already failed"):
+            await consilium.execute_broadcast(
+                consilium_id, actor="human", confirmation_channel="voice"
+            )
+
+        failed_resources = {
+            entry["resource"]
+            for entry in audit.list(limit=20)
+            if entry["action"] == "approval.failed"
+        }
+        assert {f"approval:{cicero_id}", f"approval:{consilium_id}"} <= failed_resources
+        assert audit.verify()["valid"] is True
+    finally:
+        await cicero.close()
+        await consilium.close()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import IntEnum
@@ -144,7 +145,7 @@ class GuardrailBoundary:
         )
         return result
 
-    def _fail_execution(self, request_id: str, *, actor: str, exc: Exception) -> None:
+    def _fail_execution(self, request_id: str, *, actor: str, exc: BaseException) -> None:
         self.approvals.record_execution(
             request_id,
             succeeded=False,
@@ -168,7 +169,7 @@ class GuardrailBoundary:
             result = handler(action, arguments)
             if not isinstance(result, dict):
                 raise GuardrailError("Action handler must return verification evidence")
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._fail_execution(request_id, actor=actor, exc=exc)
             raise
         return self._finish_execution(
@@ -195,7 +196,7 @@ class GuardrailBoundary:
             result = await handler(action, arguments)
             if not isinstance(result, dict):
                 raise GuardrailError("Action handler must return verification evidence")
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self._fail_execution(request_id, actor=actor, exc=exc)
             raise
         return self._finish_execution(

@@ -799,17 +799,21 @@ class AngeronaBridge(_BaseHttpBridge):
         if pending.get("tool_name") != "angerona.bridge_action":
             raise BridgeApprovalError("Approval belongs to a different capability")
         payload = pending.get("arguments")
-        if not isinstance(payload, dict) or payload.get("action") not in self.ALLOWED_ACTIONS:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("action") not in self.ALLOWED_ACTIONS
+            or not isinstance(payload.get("arguments"), dict)
+        ):
             raise BridgeApprovalError("Approval payload is invalid for Angerona action")
         claimed = self.approvals.claim_for_execution(request_id, actor)
-        action = claimed["arguments"]["action"]
-        action_args = claimed["arguments"]["arguments"]
         try:
+            action = claimed["arguments"]["action"]
+            action_args = claimed["arguments"]["arguments"]
             async with self.in_flight:
                 result = self._action_executor(action, dict(action_args))
                 if not isinstance(result, dict):
                     raise SubsystemBridgeError("Angerona action executor must return a dict")
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self.approvals.record_execution(
                 request_id,
                 succeeded=False,
@@ -946,9 +950,16 @@ class ConsiliumBridge(_BaseHttpBridge):
             raise BridgeApprovalError("Approval request not found")
         if pending.get("tool_name") != "consilium.broadcast":
             raise BridgeApprovalError("Approval belongs to a different capability")
+        payload = pending.get("arguments")
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("conversation_id"), str)
+            or not isinstance(payload.get("message"), str)
+        ):
+            raise BridgeApprovalError("Approval payload is invalid for Consilium broadcast")
         claimed = self.approvals.claim_for_execution(request_id, actor)
-        args = claimed.get("arguments") or {}
         try:
+            args = claimed["arguments"]
             # Never auto-retry a broadcast POST so ambiguous transport loss cannot duplicate posts.
             result = await self._request_json_once(
                 "POST",
@@ -959,7 +970,7 @@ class ConsiliumBridge(_BaseHttpBridge):
                 },
                 extra_headers={"X-Idempotency-Key": request_id},
             )
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             self.approvals.record_execution(
                 request_id,
                 succeeded=False,
