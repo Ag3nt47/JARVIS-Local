@@ -370,12 +370,14 @@ class Services:
         self.angerona = AngeronaAdapter()
         self.angerona_control = AngeronaControlService()
         self.approvals = ApprovalService(self.database, self.audit, settings.approval_ttl_seconds)
+        self.inference = ChatInferenceRuntime(settings, self.provider)
         self.federation = FederationService.from_environment(
             settings,
             self.database,
             self.provider,
             self.approvals,
             self.audit,
+            chat_provider=self.inference.local,
         )
         self.tasks = TaskService(self.database, self.audit)
         self.projects = ProjectService(self.database, self.audit)
@@ -406,7 +408,6 @@ class Services:
             self.angerona_control,
             self.angerona_tactics,
         )
-        self.inference = ChatInferenceRuntime(settings, self.provider)
         self.chat = ChatService(
             settings,
             self.inference.router,

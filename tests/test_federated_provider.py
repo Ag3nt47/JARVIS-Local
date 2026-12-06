@@ -5,6 +5,7 @@ import base64
 import json
 import ssl
 from contextlib import suppress
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -547,8 +548,9 @@ def test_connection_error_after_headers_never_falls_back(identity, failure, phas
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["completed", "unconfigured_alias", "denied_scope"])
+@pytest.mark.parametrize("backend", ["ollama", "llama_cpp"])
 async def test_signed_router_against_real_federation_endpoint(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch, outcome: str
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, outcome: str, backend: str
 ):
     signing_key = Ed25519PrivateKey.generate()
     public_bytes = signing_key.public_key().public_bytes(
@@ -576,7 +578,7 @@ async def test_signed_router_against_real_federation_endpoint(
         json.dumps({"workspace": str(settings.allowed_roots[0])}),
     )
 
-    app = create_app(settings)
+    app = create_app(replace(settings, inference_backend=backend))
     backend_calls = []
     endpoint = "https://127.0.0.1"
 
@@ -594,7 +596,24 @@ async def test_signed_router_against_real_federation_endpoint(
 
     async with app.router.lifespan_context(app):
         assert app.state.services.federation.enabled
-        monkeypatch.setattr(app.state.services.provider, "chat", backend_chat)
+        services = app.state.services
+        assert services.federation.provider is services.provider
+        assert services.federation.chat_provider is services.inference.local
+        assert (services.inference.local is services.provider) == (backend == "ollama")
+
+        async def forbidden_dispatch(*args, **kwargs):
+            raise AssertionError("Inbound chat reached an unintended provider or outward router")
+
+        async def unavailable_health():
+            return False
+
+        monkeypatch.setattr(services.inference.router, "chat", forbidden_dispatch)
+        monkeypatch.setattr(services.inference.router, "stream_chat", forbidden_dispatch)
+        if backend == "llama_cpp":
+            monkeypatch.setattr(services.provider, "chat", forbidden_dispatch)
+            monkeypatch.setattr(services.provider, "embed", forbidden_dispatch)
+            monkeypatch.setattr(services.provider, "health", unavailable_health)
+        monkeypatch.setattr(services.inference.local, "chat", backend_chat)
         provider = FederatedProvider(
             endpoint,
             MODEL,
