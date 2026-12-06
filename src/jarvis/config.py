@@ -37,6 +37,10 @@ class Settings:
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = "qwen3:4b"
     ollama_embed_model: str = "nomic-embed-text:latest"
+    inference_backend: str = "ollama"
+    inference_chat_model: str | None = None
+    llama_cpp_base_url: str = "http://127.0.0.1:8080"
+    llama_cpp_max_tokens: int = 512
     allowed_roots: tuple[Path, ...] = field(
         default_factory=lambda: (_default_project_root(),)
     )
@@ -59,6 +63,11 @@ class Settings:
     outbound_notifications_enabled: bool = False
 
     @property
+    def chat_model(self) -> str:
+        """Return the configured chat model, preserving the Ollama default."""
+        return self.inference_chat_model or self.ollama_chat_model
+
+    @property
     def database_path(self) -> Path:
         return self.data_dir / "jarvis.sqlite3"
 
@@ -68,6 +77,40 @@ class Settings:
 
     def validate(self) -> None:
         """Reject insecure or malformed configuration before startup."""
+        if self.inference_backend not in {"ollama", "llama_cpp"}:
+            raise ValueError("inference.backend must be ollama or llama_cpp")
+        if self.inference_chat_model is not None and (
+            not isinstance(self.inference_chat_model, str) or not self.inference_chat_model.strip()
+        ):
+            raise ValueError("inference.model must be a nonempty string")
+        if self.inference_backend == "llama_cpp":
+            parsed_inference = urlparse(self.llama_cpp_base_url)
+            try:
+                inference_host = parsed_inference.hostname
+                inference_port = parsed_inference.port
+                inference_loopback = inference_host == "localhost" or (
+                    inference_host is not None and ipaddress.ip_address(inference_host).is_loopback
+                )
+            except ValueError:
+                inference_loopback = False
+                inference_port = None
+            if (
+                parsed_inference.scheme not in {"http", "https"}
+                or not inference_loopback
+                or parsed_inference.username is not None
+                or parsed_inference.password is not None
+                or parsed_inference.path not in {"", "/"}
+                or parsed_inference.query
+                or parsed_inference.fragment
+                or inference_port == 0
+            ):
+                raise ValueError("llama_cpp.base_url must be a loopback server root URL")
+            if (
+                isinstance(self.llama_cpp_max_tokens, bool)
+                or not isinstance(self.llama_cpp_max_tokens, int)
+                or self.llama_cpp_max_tokens < 1
+            ):
+                raise ValueError("llama_cpp.max_tokens must be a positive integer")
         if not 1 <= self.port <= 65535:
             raise ValueError("JARVIS port must be between 1 and 65535")
         try:
@@ -167,6 +210,24 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
                     _lookup(data, "ollama", "embedding_model", "nomic-embed-text:latest"),
                 )
             ),
+        ),
+        inference_backend=os.getenv(
+            "JARVIS_INFERENCE_BACKEND",
+            str(_lookup(data, "inference", "backend", "ollama")),
+        ),
+        inference_chat_model=os.getenv(
+            "JARVIS_INFERENCE_MODEL",
+            _lookup(data, "inference", "model", None),
+        ),
+        llama_cpp_base_url=os.getenv(
+            "JARVIS_LLAMA_CPP_BASE_URL",
+            str(_lookup(data, "llama_cpp", "base_url", "http://127.0.0.1:8080")),
+        ),
+        llama_cpp_max_tokens=int(
+            os.getenv(
+                "JARVIS_LLAMA_CPP_MAX_TOKENS",
+                str(_lookup(data, "llama_cpp", "max_tokens", 512)),
+            )
         ),
         allowed_roots=tuple(
             (project_root / str(root) if not Path(str(root)).is_absolute() else Path(str(root)))

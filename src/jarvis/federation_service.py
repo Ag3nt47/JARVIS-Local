@@ -16,7 +16,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .audit import AuditLog, utc_now
 from .config import Settings
@@ -37,7 +37,11 @@ from .federation import (
     verify_capability_request,
 )
 from .providers import OllamaError, OllamaProvider
+from .providers.generation_options import GenerationOptions
 from .services import ApprovalService
+
+if TYPE_CHECKING:
+    from .os_shell.inference_router import ChatProvider
 
 FEDERATION_ENDPOINT = "/api/federation/v1/capabilities"
 FEDERATION_ENVELOPE_HEADER = "X-Jarvis-Federation-Envelope"
@@ -233,6 +237,7 @@ class FederationService:
         audit: AuditLog,
         settings: Settings,
         configuration_error: str | None = None,
+        chat_provider: ChatProvider | None = None,
     ) -> None:
         self.enabled = enabled
         self.node_id = node_id
@@ -242,6 +247,7 @@ class FederationService:
         self.replay_store = replay_store
         self.result_store = result_store
         self.provider = provider
+        self.chat_provider = chat_provider if chat_provider is not None else provider
         self.approvals = approvals
         self.audit = audit
         self.settings = settings
@@ -255,6 +261,8 @@ class FederationService:
         provider: OllamaProvider,
         approvals: ApprovalService,
         audit: AuditLog,
+        *,
+        chat_provider: ChatProvider | None = None,
     ) -> FederationService:
         """Build an opt-in service without making invalid config remotely reachable."""
 
@@ -268,6 +276,7 @@ class FederationService:
                 replay_store=None,
                 result_store=None,
                 provider=provider,
+                chat_provider=chat_provider,
                 approvals=approvals,
                 audit=audit,
                 settings=settings,
@@ -292,6 +301,7 @@ class FederationService:
                 replay_store=None,
                 result_store=None,
                 provider=provider,
+                chat_provider=chat_provider,
                 approvals=approvals,
                 audit=audit,
                 settings=settings,
@@ -306,6 +316,7 @@ class FederationService:
             replay_store=replay_store,
             result_store=result_store,
             provider=provider,
+            chat_provider=chat_provider,
             approvals=approvals,
             audit=audit,
             settings=settings,
@@ -449,16 +460,21 @@ class FederationService:
     ) -> dict[str, Any]:
         payload = capability.payload
         if isinstance(payload, ComputeChatRequest):
-            result = await self.provider.chat(
+            result = await self.chat_provider.chat(
                 [
                     {"role": message.role, "content": message.content}
                     for message in payload.messages
                 ],
                 model=payload.model,
                 tools=None,
+                options=GenerationOptions(
+                    max_tokens=payload.max_tokens,
+                    temperature=payload.temperature,
+                ),
             )
             message = result.get("message", {})
             content = str(message.get("content", ""))
+            # Defensive text-size ceiling; the backend enforces tokens.
             content = content[: payload.max_tokens * 8]
             return {
                 "status": "completed",
