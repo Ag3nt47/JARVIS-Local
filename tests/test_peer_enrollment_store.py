@@ -203,14 +203,17 @@ def test_complete_replacement_is_atomic_and_revokes_omitted_peers(database: Data
     with pytest.raises(ValueError, match="origins must be unique"):
         store.replace_authenticated((windows, duplicate_origin))
 
-    assert store.load_snapshot(
-        FakeCustody(
-            trusts={
-                "trust:jarvis/windows.primary": FakeTls(),
-                "trust:jarvis/linux.primary": FakeTls(),
-            }
-        )
-    ).generation == 1
+    assert (
+        store.load_snapshot(
+            FakeCustody(
+                trusts={
+                    "trust:jarvis/windows.primary": FakeTls(),
+                    "trust:jarvis/linux.primary": FakeTls(),
+                }
+            )
+        ).generation
+        == 1
+    )
     assert store.replace_authenticated((linux,)) == 2
     assert [record.peer_id for record in store.saved()] == ["linux.node"]
     all_records = {record.peer_id: record for record in store.saved(include_revoked=True)}
@@ -229,9 +232,7 @@ def test_custody_resolution_fails_closed(database: Database, mismatch: str) -> N
             signers={"keychain:jarvis/local.primary": FakeSigner("local.rotated")}
         )
     elif mismatch == "tls":
-        custody = FakeCustody(
-            trusts={"trust:jarvis/windows.primary": FakeTls("peer.ca.rotated")}
-        )
+        custody = FakeCustody(trusts={"trust:jarvis/windows.primary": FakeTls("peer.ca.rotated")})
     else:
         custody = BrokenCustody()
 

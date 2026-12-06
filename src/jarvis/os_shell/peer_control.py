@@ -314,6 +314,16 @@ class PeerEnrollmentRegistry:
         self._lock = threading.RLock()
         self._snapshot = PeerEnrollmentSnapshot(0, tuple(peers))
 
+    @classmethod
+    def from_snapshot(cls, snapshot: PeerEnrollmentSnapshot) -> PeerEnrollmentRegistry:
+        """Restore a durable generation without replaying it as fresh enrollment."""
+
+        if not isinstance(snapshot, PeerEnrollmentSnapshot):
+            raise TypeError("snapshot must be a PeerEnrollmentSnapshot")
+        registry = cls()
+        registry._snapshot = snapshot
+        return registry
+
     def snapshot(self) -> PeerEnrollmentSnapshot:
         with self._lock:
             return self._snapshot
