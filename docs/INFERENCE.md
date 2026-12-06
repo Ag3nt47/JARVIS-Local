@@ -98,7 +98,7 @@ The physical Windows–Mac trial used llama.cpp b12681 at upstream commit
 threads, flash attention disabled, and a 1 Gbps Ethernet link. Windows reached
 the Mac Metal RPC worker through an authenticated loopback tunnel. Logs on both
 computers confirmed the requested remote layer assignments and normal RPC
-shutdown; the Mac worker remained below memory pressure and did not add swap.
+shutdown; Mac memory pressure held at 62% and swap did not grow.
 
 The controlled placement sweep kept Windows CPU layers first and GTX 1060
 layers 21–32, including output, fixed while moving consecutive intermediate
