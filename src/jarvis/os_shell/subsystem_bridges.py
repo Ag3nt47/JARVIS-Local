@@ -831,6 +831,14 @@ class AngeronaBridge(_BaseHttpBridge):
         return result
 
 
+def _participant_names(value: Any) -> list[str]:
+    """Up to 16 short participant names; anything that is not a list of strings is dropped."""
+    if not isinstance(value, list):
+        return []
+    names = [item.strip()[:80] for item in value if isinstance(item, str) and item.strip()]
+    return names[:16]
+
+
 class ConsiliumBridge(_BaseHttpBridge):
     """Narrow authenticated Consilium bridge; never reads state files or PeerLink 8470."""
 
@@ -881,7 +889,7 @@ class ConsiliumBridge(_BaseHttpBridge):
             "enabled": True,
             "council_bar_enabled": True,
             "status": str(payload.get("status", "unknown")),
-            "participants": list(payload.get("participants", []))[:16],
+            "participants": _participant_names(payload.get("participants")),
             "metrics": self.bridge_metrics(),
         }
 

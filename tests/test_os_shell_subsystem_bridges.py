@@ -518,3 +518,15 @@ async def test_bridge_mutations_record_audit_and_block_replay_on_cancellation(
     finally:
         await cicero.close()
         await consilium.close()
+
+
+def test_consilium_status_participants_accept_only_bounded_string_lists() -> None:
+    from jarvis.os_shell.subsystem_bridges import _participant_names
+
+    assert _participant_names(["gpt", " gemini ", "", 7, None]) == ["gpt", "gemini"]
+    assert _participant_names("gpt") == []
+    assert _participant_names({"gpt": 1}) == []
+    assert _participant_names(42) == []
+    assert _participant_names(None) == []
+    assert len(_participant_names(["x" * 200] * 40)) == 16
+    assert _participant_names(["x" * 200])[0] == "x" * 80
