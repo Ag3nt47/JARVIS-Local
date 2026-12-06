@@ -126,6 +126,22 @@ def test_desktop_button_hides_until_reopened() -> None:
     assert button.visible
 
 
+def test_button_hide_failure_still_hides_shell() -> None:
+    layer = Layer()
+    widget, _button, binding = make(layer)
+    binding.show()
+
+    def fail_button_hide() -> None:
+        raise RuntimeError("button could not hide")
+
+    binding.hide_button = fail_button_hide
+    with pytest.raises(RuntimeError, match="button could not hide"):
+        binding.hide()
+
+    assert widget.hidden == 1
+    assert not widget.visible
+
+
 def test_missing_pyside6_reports_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("PySide6", "PySide6.QtCore", "PySide6.QtWidgets"):
         monkeypatch.setitem(sys.modules, name, None)

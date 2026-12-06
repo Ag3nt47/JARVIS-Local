@@ -65,8 +65,13 @@ class ShellWindowBinding:
         return status
 
     def hide(self) -> None:
-        self.hide_button()
-        self.hide_widget()
+        # Hide the shell first so a failure in the separate topmost button
+        # cannot leave the main window visible. Still attempt both hides so
+        # either widget can recover on the controller's next retry.
+        try:
+            self.hide_widget()
+        finally:
+            self.hide_button()
 
 
 @dataclass(slots=True)
