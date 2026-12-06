@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import io
 import math
@@ -8,6 +9,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import wave
 import weakref
 from pathlib import Path
@@ -554,6 +556,15 @@ def test_local_stt_and_tts_subprocess_adapters_and_discovery(tmp_path: Path, mon
     fake_piper.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_piper_model = tmp_path / "en_US.onnx"
     fake_piper_model.write_bytes(b"onnx")
+    voice_env = {
+        "JARVIS_WHISPER_CLI": str(fake_cli),
+        "JARVIS_WHISPER_MODEL": str(fake_model),
+        "JARVIS_PIPER_BIN": str(fake_piper),
+        "JARVIS_PIPER_MODEL": str(fake_piper_model),
+    }
+    _no_rate_stt, no_rate_tts = discover_local_voice_adapters(env=voice_env)
+    assert not (isinstance(no_rate_tts, PiperTtsAdapter) and no_rate_tts.available)
+    (tmp_path / "en_US.onnx.json").write_text('{"audio": {"sample_rate": 22050}}', encoding="utf-8")
 
     stt, tts = discover_local_voice_adapters(
         env={
@@ -566,6 +577,7 @@ def test_local_stt_and_tts_subprocess_adapters_and_discovery(tmp_path: Path, mon
     assert isinstance(stt, WhisperCliSttAdapter)
     assert isinstance(tts, PiperTtsAdapter)
     assert stt.available is True and tts.available is True
+    assert tts.output_sample_rate_hz == 22_050
 
     disabled_stt, disabled_tts = discover_local_voice_adapters(
         env={"JARVIS_LOCAL_STT": "none", "JARVIS_LOCAL_TTS": "disabled"}
@@ -709,3 +721,234 @@ def test_faster_whisper_adapter_and_session_transcribe_pcm16(tmp_path: Path, mon
         assert audit.verify()["valid"] is True
     finally:
         db.close()
+
+
+class _RecordingSink:
+    def __init__(self) -> None:
+        self.events: list[object] = []
+        self.buffer = bytearray()
+        self.on_drain = None
+        self.close_count = 0
+
+    def write(self, pcm16: bytes) -> None:
+        self.events.append("write")
+        self.buffer.extend(pcm16)
+
+    def drain(self, sample_rate_hz, should_stop) -> bool:
+        self.events.append(("drain", sample_rate_hz, bytes(self.buffer)))
+        if self.on_drain is not None:
+            self.on_drain()
+        return not should_stop()
+
+    def stop(self) -> None:
+        self.events.append("stop")
+
+    def close(self) -> None:
+        self.events.append("close")
+        self.close_count += 1
+
+
+@contextlib.contextmanager
+def _sink_session(tmp_path, tts, sink):
+    database, audit = _make_audit(tmp_path)
+    try:
+        sensors = SensorPrivacyController(audit=audit)
+        session = LocalVoiceSession(
+            sensors, stt=FakeStt(), tts=tts, audit=audit, speaker_factory=lambda: sink
+        )
+        yield sensors, session
+    finally:
+        database.close()
+
+
+def _drains(sink):
+    return [event for event in sink.events if isinstance(event, tuple)]
+
+
+def _rated_tts(rate, *chunks):
+    tts = FakeTts(list(chunks))
+    tts.output_sample_rate_hz = rate
+    return tts
+
+
+def test_speak_drains_every_chunk_at_adapter_rate_before_release(tmp_path) -> None:
+    first, second = _tone_frame(1000), _tone_frame(2000)
+    sink = _RecordingSink()
+    with _sink_session(tmp_path, _rated_tts(22_050, first, second), sink) as (_sensors, session):
+        result = session.speak("hello operator")
+    assert result["completed"] is True and result["interrupted"] is False
+    assert _drains(sink) == [("drain", 22_050, first + second)]
+    assert sink.events.index(_drains(sink)[0]) < sink.events.index("close")
+    assert sink.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_speak_async_drains_every_chunk_before_release(tmp_path) -> None:
+    first, second = _tone_frame(1000), _tone_frame(2000)
+    sink = _RecordingSink()
+    with _sink_session(tmp_path, _rated_tts(24_000, first, second), sink) as (_sensors, session):
+        result = await session.speak_async("hello operator")
+    assert result["completed"] is True
+    assert _drains(sink) == [("drain", 24_000, first + second)]
+    assert sink.events.index(_drains(sink)[0]) < sink.events.index("close")
+    assert sink.close_count == 1
+
+
+@pytest.mark.asyncio
+async def test_speak_async_caller_chunks_need_explicit_rate(tmp_path) -> None:
+    from jarvis.os_shell.voice_privacy import VoicePrivacyError
+
+    chunk = _tone_frame(1000)
+
+    async def chunks():
+        yield chunk
+
+    sink = _RecordingSink()
+    with _sink_session(tmp_path, _rated_tts(22_050), sink) as (_sensors, session):
+        with pytest.raises(VoicePrivacyError, match="sample_rate_hz"):
+            await session.speak_async("hello operator", chunks=chunks())
+        assert _drains(sink) == [] and sink.close_count == 1
+        result = await session.speak_async("hello operator", chunks=chunks(), sample_rate_hz=48_000)
+    assert result["completed"] is True
+    assert _drains(sink) == [("drain", 48_000, chunk)]
+
+
+def test_barge_in_during_playback_stops_sink_before_release(tmp_path) -> None:
+    sink = _RecordingSink()
+    outcome: dict[str, bool] = {}
+    tts = _rated_tts(16_000, _tone_frame(1000))
+    with _sink_session(tmp_path, tts, sink) as (_sensors, session):
+        sink.on_drain = lambda: outcome.setdefault("barged", session.barge_in())
+        result = session.speak("hello operator")
+    assert outcome["barged"] is True
+    assert result["interrupted"] is True and result["completed"] is False
+    assert sink.events.index("stop") < sink.events.index("close")
+    assert sink.close_count == 1
+
+
+def test_speaker_kill_from_another_thread_stops_drain_promptly() -> None:
+    from jarvis.os_shell.voice_privacy import LocalWavPlaybackSink
+
+    started = threading.Event()
+    counts = {"halt": 0, "close": 0}
+
+    class _BlockingSink(LocalWavPlaybackSink):
+        def _start(self, wav_path):
+            started.set()
+            return "playing"
+
+        def _finished(self, active):
+            return False
+
+        def _halt(self, active):
+            counts["halt"] += 1
+
+        def close(self):
+            counts["close"] += 1
+            super().close()
+
+    sink = _BlockingSink(poll_seconds=0.01)
+    sensors = SensorPrivacyController()
+    session = LocalVoiceSession(
+        sensors,
+        stt=FakeStt(),
+        tts=_rated_tts(16_000, _tone_frame(1000)),
+        speaker_factory=lambda: sink,
+    )
+    timing: dict[str, object] = {}
+
+    def killer() -> None:
+        timing["started"] = started.wait(5)
+        timing["killed"] = time.monotonic()
+        sensors.kill(SensorKind.SPEAKER)
+
+    thread = threading.Thread(target=killer)
+    thread.start()
+    with pytest.raises(SensorKilledError):
+        session.speak("hello operator")
+    elapsed = time.monotonic() - timing["killed"]
+    thread.join(5)
+    assert timing.get("started") is True
+    assert elapsed < 1.0
+    assert counts == {"halt": 1, "close": 1}
+    sink.stop()
+    sink.close()
+    assert counts["halt"] == 1
+
+
+def test_speak_fails_closed_before_synthesis_when_tts_rate_is_unknown(tmp_path) -> None:
+    from jarvis.os_shell.voice_privacy import VoicePrivacyError
+
+    tts = FakeTts([_tone_frame(1000)])
+    tts.output_sample_rate_hz = None
+    calls: list[str] = []
+    original = tts.synthesize
+    tts.synthesize = lambda text: calls.append(text) or original(text)
+    sink = _RecordingSink()
+    with (
+        _sink_session(tmp_path, tts, sink) as (_sensors, session),
+        pytest.raises(VoicePrivacyError, match="sample rate"),
+    ):
+        session.speak("hello operator")
+    assert calls == [] and _drains(sink) == [] and sink.close_count == 1
+
+
+def test_local_wav_playback_sink_plays_private_wav_and_stops(tmp_path) -> None:
+    import wave
+
+    from jarvis.os_shell.voice_privacy import LocalWavPlaybackSink, VoicePrivacyError
+
+    seen: dict[str, object] = {"halted": 0}
+
+    class _Sink(LocalWavPlaybackSink):
+        def _start(self, wav_path):
+            with wave.open(str(wav_path), "rb") as wav_file:
+                seen["rate"] = wav_file.getframerate()
+                seen["frames"] = wav_file.readframes(wav_file.getnframes())
+            seen["path"] = wav_path
+            return "fake"
+
+        def _finished(self, active):
+            return True
+
+        def _halt(self, active):
+            seen["halted"] += 1
+
+    pcm = _tone_frame(1500)
+    sink = _Sink(poll_seconds=0.01)
+    sink.write(pcm[:320])
+    sink.write(pcm[320:])
+    assert sink.drain(24_000, lambda: False) is True
+    assert seen["rate"] == 24_000 and seen["frames"] == pcm
+    assert not seen["path"].exists()
+    sink.write(pcm)
+    assert sink.drain(24_000, lambda: True) is False
+    assert seen["halted"] == 2
+    sink.close()
+    with pytest.raises(VoicePrivacyError):
+        sink.write(pcm)
+
+
+def test_wav_reader_rejects_unexpected_sample_rate(tmp_path) -> None:
+    from jarvis.os_shell.voice_privacy import VoicePrivacyError, _iter_wav_pcm16_chunks
+
+    path = tmp_path / "speech.wav"
+    _write_wav_file(path, _tone_frame(1000), sample_rate_hz=22_050)
+    with pytest.raises(VoicePrivacyError, match="sample rate"):
+        list(_iter_wav_pcm16_chunks(path, chunk_bytes=640, expected_rate_hz=16_000))
+    chunks = _iter_wav_pcm16_chunks(path, chunk_bytes=640, expected_rate_hz=22_050)
+    assert b"".join(chunks) == _tone_frame(1000)
+
+
+def test_piper_reads_rate_from_model_config_and_fails_closed(tmp_path) -> None:
+    from jarvis.os_shell.voice_privacy import PiperTtsAdapter
+
+    exe = tmp_path / "piper.exe"
+    exe.write_bytes(b"x")
+    model = tmp_path / "voice.onnx"
+    model.write_bytes(b"x")
+    missing = PiperTtsAdapter(executable=exe, model_path=model)
+    assert missing.available is False and missing.output_sample_rate_hz is None
+    (tmp_path / "voice.onnx.json").write_text('{"audio": {"sample_rate": 22050}}', encoding="utf-8")
+    configured = PiperTtsAdapter(executable=exe, model_path=model)
+    assert configured.available is True and configured.output_sample_rate_hz == 22_050

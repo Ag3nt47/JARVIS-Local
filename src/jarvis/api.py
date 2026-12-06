@@ -64,6 +64,7 @@ from .orchestration import TERMINAL_STATES, OrchestrationService, TurnCancelled
 from .os_shell.inference_runtime import ChatInferenceRuntime
 from .os_shell.voice_privacy import (
     LocalVoiceSession,
+    LocalWavPlaybackSink,
     SensorKilledError,
     SensorKind,
     SensorPrivacyController,
@@ -429,6 +430,7 @@ class Services:
             stt=stt_adapter,
             tts=tts_adapter,
             audit=self.audit,
+            speaker_factory=LocalWavPlaybackSink,
         )
         self.tools = ToolRegistry(
             settings,

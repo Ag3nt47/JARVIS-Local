@@ -14,6 +14,7 @@ import asyncio
 import importlib.util
 import io
 import itertools
+import json
 import logging
 import math
 import os
@@ -31,7 +32,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, TypeGuard
 
 from ..audit import AuditLog
 from ..privacy import redact_sensitive_text
@@ -915,6 +916,8 @@ class TtsAdapter(Protocol):
     def engine_name(self) -> str: ...
     @property
     def available(self) -> bool: ...
+    @property
+    def output_sample_rate_hz(self) -> int | None: ...
     def synthesize(self, text: str) -> Iterator[bytes]: ...
     def stop(self) -> None: ...
     def close(self) -> None: ...
@@ -935,6 +938,7 @@ class UnavailableSttAdapter:
 class UnavailableTtsAdapter:
     engine_name = "none"
     available = False
+    output_sample_rate_hz = None
 
     def synthesize(self, text: str) -> Iterator[bytes]:
         del text
@@ -1004,11 +1008,17 @@ def _iter_wav_pcm16_chunks(
     *,
     chunk_bytes: int,
     stop_event: threading.Event | None = None,
+    expected_rate_hz: int | None = None,
 ) -> Iterator[bytes]:
     size = _require_positive_int(chunk_bytes, "chunk_bytes")
     if size % 2 != 0:
         raise ValueError("chunk_bytes must be even for PCM16 frames")
     with wave.open(str(wav_path), "rb") as wav_file:
+        if expected_rate_hz is not None and wav_file.getframerate() != expected_rate_hz:
+            raise VoicePrivacyError(
+                f"TTS WAV sample rate {wav_file.getframerate()} Hz does not match "
+                f"the expected {expected_rate_hz} Hz"
+            )
         if wav_file.getsampwidth() != 2:
             raise VoicePrivacyError(
                 f"Expected 16-bit PCM WAV output, got {wav_file.getsampwidth() * 8}-bit"
@@ -1056,6 +1066,11 @@ class MacOsSayTtsAdapter:
     @property
     def available(self) -> bool:
         return not self._closed and sys.platform == "darwin" and self._executable.is_file()
+
+    @property
+    def output_sample_rate_hz(self) -> int:
+        """Sample rate of the mono PCM16 chunks yielded by synthesize()."""
+        return self._sample_rate_hz
 
     def synthesize(self, text: str) -> Iterator[bytes]:
         if not isinstance(text, str) or not text.strip():
@@ -1122,6 +1137,7 @@ class MacOsSayTtsAdapter:
                 wav_path,
                 chunk_bytes=self._chunk_bytes,
                 stop_event=self._stop_event,
+                expected_rate_hz=self.output_sample_rate_hz,
             )
         finally:
             with self._lock:
@@ -1142,6 +1158,22 @@ class MacOsSayTtsAdapter:
         self.stop()
 
 
+def _read_piper_sample_rate(model_path: Path) -> int | None:
+    """Read Piper's output rate from <model>.json; None means the voice must not be used."""
+    config_path = model_path.with_name(model_path.name + ".json")
+    try:
+        if config_path.stat().st_size > 1_048_576:
+            return None
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    audio = config.get("audio") if isinstance(config, dict) else None
+    rate = audio.get("sample_rate") if isinstance(audio, dict) else None
+    if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+        return None
+    return rate
+
+
 class PiperTtsAdapter:
     """Local Piper ONNX neural TTS adapter streaming raw PCM16 from stdout."""
 
@@ -1157,6 +1189,7 @@ class PiperTtsAdapter:
     ) -> None:
         self._executable = Path(executable)
         self._model_path = Path(model_path)
+        self._sample_rate_hz = _read_piper_sample_rate(self._model_path)
         self._chunk_bytes = _require_positive_int(chunk_bytes, "chunk_bytes")
         if self._chunk_bytes % 2 != 0:
             raise ValueError("chunk_bytes must be even")
@@ -1168,7 +1201,17 @@ class PiperTtsAdapter:
 
     @property
     def available(self) -> bool:
-        return not self._closed and self._executable.is_file() and self._model_path.is_file()
+        return (
+            not self._closed
+            and self._sample_rate_hz is not None
+            and self._executable.is_file()
+            and self._model_path.is_file()
+        )
+
+    @property
+    def output_sample_rate_hz(self) -> int | None:
+        """Sample rate of the mono PCM16 chunks yielded by synthesize()."""
+        return self._sample_rate_hz
 
     def synthesize(self, text: str) -> Iterator[bytes]:
         if not isinstance(text, str) or not text.strip():
@@ -1244,6 +1287,10 @@ class PiperTtsAdapter:
         self.stop()
 
 
+# Must match the SpeechAudioFormatInfo in the SAPI script.
+_SAPI_SAMPLE_RATE_HZ = 16_000
+
+
 class WindowsSpeechTtsAdapter:
     """Local Windows System.Speech SAPI TTS adapter using PowerShell and wiped temp WAV."""
 
@@ -1255,7 +1302,10 @@ class WindowsSpeechTtsAdapter:
         "$synth=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
         "try{"
         "if($synth.GetInstalledVoices().Count -eq 0){exit 2};"
-        "$synth.SetOutputToWaveFile($env:JARVIS_VOICE_WAV_PATH);"
+        "$fmt=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo("
+        "16000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,"
+        "[System.Speech.AudioFormat.AudioChannel]::Mono);"
+        "$synth.SetOutputToWaveFile($env:JARVIS_VOICE_WAV_PATH,$fmt);"
         "$synth.Speak($text)"
         "}finally{$synth.Dispose()}"
     )
@@ -1312,6 +1362,11 @@ class WindowsSpeechTtsAdapter:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
+
+    @property
+    def output_sample_rate_hz(self) -> int:
+        """Sample rate of the mono PCM16 chunks yielded by synthesize()."""
+        return _SAPI_SAMPLE_RATE_HZ
 
     def synthesize(self, text: str) -> Iterator[bytes]:
         if not isinstance(text, str) or not text.strip():
@@ -1378,6 +1433,7 @@ class WindowsSpeechTtsAdapter:
                 wav_path,
                 chunk_bytes=self._chunk_bytes,
                 stop_event=self._stop_event,
+                expected_rate_hz=self.output_sample_rate_hz,
             )
         finally:
             with self._lock:
@@ -1747,6 +1803,162 @@ class VoiceFrameResult:
     utterance_bytes: int = 0
 
 
+class PlaybackSink(Protocol):
+    """Speaker handle that buffers PCM16 mono audio and plays it before it is released."""
+
+    def write(self, pcm16: bytes) -> None: ...
+    def drain(self, sample_rate_hz: int, should_stop: Callable[[], bool]) -> bool: ...
+    def stop(self) -> None: ...
+    def close(self) -> None: ...
+
+
+def _is_playback_sink(handle: object) -> TypeGuard[PlaybackSink]:
+    names = ("write", "drain", "stop", "close")
+    return all(callable(getattr(handle, name, None)) for name in names)
+
+
+_PLAYBACK_JOIN_SECONDS = 2.0
+
+
+class _WinsoundPlayback:
+    """Synchronous winsound playback on a worker thread; done is set when the call returns."""
+
+    def __init__(self, wav_path: Path) -> None:
+        self.done = threading.Event()
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(
+            target=self._run, args=(str(wav_path),), name="jarvis-winsound", daemon=True
+        )
+
+    def _run(self, path: str) -> None:
+        import winsound
+
+        try:
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+        except Exception as exc:  # noqa: BLE001 - reported by drain() as a playback failure
+            self.error = exc
+        finally:
+            self.done.set()
+
+
+class LocalWavPlaybackSink:
+    """Play buffered PCM16 mono audio from a private temporary WAV file.
+
+    Windows plays the file with a synchronous winsound call on a worker thread;
+    macOS and Linux use afplay or aplay. drain() blocks until playback ends or should_stop()
+    fires; stop() and close() halt playback so the speaker kill switch releases the device.
+    """
+
+    MAX_BUFFER_BYTES = 64 * 1024 * 1024
+
+    def __init__(self, *, poll_seconds: float = 0.05) -> None:
+        self._poll_seconds = _require_positive_float(poll_seconds, "poll_seconds")
+        self._lock = threading.Lock()
+        self._buffer = bytearray()
+        self._active: object | None = None
+        self._closed = False
+
+    def write(self, pcm16: bytes) -> None:
+        with self._lock:
+            if self._closed:
+                raise VoicePrivacyError("Speaker playback sink is closed")
+            if len(self._buffer) + len(pcm16) > self.MAX_BUFFER_BYTES:
+                raise VoicePrivacyError("Speech audio exceeds the playback buffer limit")
+            self._buffer.extend(pcm16)
+
+    def drain(self, sample_rate_hz: int, should_stop: Callable[[], bool]) -> bool:
+        """Play everything buffered; return False if stopped, closed or cancelled first."""
+        rate = _require_positive_int(sample_rate_hz, "sample_rate_hz")
+        with self._lock:
+            if self._closed:
+                return False
+            pcm = bytes(self._buffer)
+            self._buffer.clear()
+        if not pcm:
+            return True
+        wav = _pcm16_to_wav_bytes(pcm, rate)
+        temp_dir = Path(tempfile.mkdtemp(prefix="jarvis-playback-"))
+        wav_path = temp_dir / "speech.wav"
+        try:
+            wav_path.write_bytes(wav)
+            started: object | None = None
+            with self._lock:
+                if self._closed:
+                    return False
+                started = self._active = self._start(wav_path)
+            while True:
+                if should_stop():
+                    return False
+                with self._lock:
+                    active = self._active
+                if active is None:
+                    return False
+                if self._finished(active):
+                    error = getattr(active, "error", None)
+                    if error is not None:
+                        raise VoicePrivacyError("Local audio playback failed") from error
+                    return True
+                time.sleep(self._poll_seconds)
+        finally:
+            self.stop()
+            if isinstance(started, _WinsoundPlayback):
+                started.thread.join(timeout=_PLAYBACK_JOIN_SECONDS)
+            still_playing = isinstance(started, _WinsoundPlayback) and started.thread.is_alive()
+            try:
+                if not still_playing:  # file still open; temp-dir cleanup removes it later
+                    _wipe_and_unlink(wav_path)
+            except OSError:
+                pass
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def stop(self) -> None:
+        with self._lock:
+            active, self._active = self._active, None
+        if active is not None:
+            self._halt(active)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._buffer.clear()
+        self.stop()
+
+    def _start(self, wav_path: Path) -> object:
+        if sys.platform == "win32":
+            playback = _WinsoundPlayback(wav_path)
+            playback.thread.start()
+            return playback
+        player = shutil.which("afplay" if sys.platform == "darwin" else "aplay")
+        if player is None:
+            raise VoiceAdapterUnavailableError("No local audio player (afplay/aplay) is installed")
+        args = (
+            [player, str(wav_path)] if sys.platform == "darwin" else [player, "-q", str(wav_path)]
+        )
+        return subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+        )
+
+    def _finished(self, active: object) -> bool:
+        if isinstance(active, subprocess.Popen):
+            return active.poll() is not None
+        if isinstance(active, _WinsoundPlayback):
+            return active.done.is_set()
+        return True
+
+    def _halt(self, active: object) -> None:
+        if isinstance(active, subprocess.Popen):
+            _terminate_process(active)
+        elif isinstance(active, _WinsoundPlayback):
+            import winsound
+
+            winsound.PlaySound(None, 0)
+            active.thread.join(timeout=_PLAYBACK_JOIN_SECONDS)
+
+
 class LocalVoiceSession:
     """Stateful local voice pipeline with volatile buffers, barge-in, and kill switches."""
 
@@ -1797,6 +2009,7 @@ class LocalVoiceSession:
         self._state = VoiceState.IDLE
         self._mic_handle_id: str | None = None
         self._speaker_handle_id: str | None = None
+        self._playback_sink: PlaybackSink | None = None
         self._awake = not self.policy.wake_word_enabled
         self._utterance_buffer = bytearray()
         self._barge_in_streak = 0
@@ -1937,6 +2150,7 @@ class LocalVoiceSession:
             self._playback_cancel.set()
             speaker_handle_id = self._speaker_handle_id
             self._speaker_handle_id = None
+            playback_sink, self._playback_sink = self._playback_sink, None
             self._barge_in_count += 1
             self._barge_in_streak = 0
 
@@ -1945,6 +2159,11 @@ class LocalVoiceSession:
         except Exception as exc:  # noqa: BLE001 - barge-in must never hang on failing TTS stop
             _LOGGER.debug("TTS stop failed during barge-in: %s", type(exc).__name__)
         self._echo.mark_playback_stopped()
+        if playback_sink is not None:
+            try:
+                playback_sink.stop()
+            except Exception as exc:  # noqa: BLE001 - barge-in must still release the speaker
+                _LOGGER.debug("Playback stop failed during barge-in: %s", type(exc).__name__)
         if speaker_handle_id is not None:
             self.sensors.release_handle(speaker_handle_id, actor=actor, reason="barge_in")
 
@@ -2189,6 +2408,15 @@ class LocalVoiceSession:
                 utterance_bytes=len(self._utterance_buffer),
             )
 
+    def _should_stop_playback(self) -> bool:
+        return self._playback_cancel.is_set() or self.sensors.is_killed(SensorKind.SPEAKER)
+
+    def _playback_rate(self) -> int:
+        rate = getattr(self._tts, "output_sample_rate_hz", None)
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0:
+            raise VoicePrivacyError("TTS engine does not report its output sample rate")
+        return rate
+
     def speak(
         self,
         text: str,
@@ -2204,11 +2432,17 @@ class LocalVoiceSession:
             if self.sensors.is_killed(SensorKind.SPEAKER):
                 raise SensorKilledError("speaker sensor is killed")
             self._playback_cancel.clear()
+            sink: PlaybackSink | None = None
             if self._speaker_handle_id is None and self._speaker_factory is not None:
-                handle_id, _ = self.sensors.open_sensor(
+                handle_id, speaker_handle = self.sensors.open_sensor(
                     SensorKind.SPEAKER, self._speaker_factory, actor=actor
                 )
                 self._speaker_handle_id = handle_id
+                if isinstance(speaker_handle, _TrackedHandle):
+                    speaker_handle = speaker_handle.handle
+                if _is_playback_sink(speaker_handle):
+                    sink = speaker_handle
+                    self._playback_sink = sink
             self._state = VoiceState.SPEAKING
 
         self._echo.start_playback()
@@ -2216,6 +2450,7 @@ class LocalVoiceSession:
         bytes_sent = 0
         interrupted = False
         try:
+            rate = self._playback_rate() if sink is not None else 0
             for chunk in self._tts.synthesize(text):
                 if self._playback_cancel.is_set() or self.sensors.is_killed(SensorKind.SPEAKER):
                     interrupted = True
@@ -2223,16 +2458,25 @@ class LocalVoiceSession:
                 self._echo.push_reference(chunk)
                 if on_chunk is not None:
                     on_chunk(chunk)
+                if sink is not None:
+                    sink.write(chunk)
                 chunks_sent += 1
                 bytes_sent += len(chunk)
                 if self._playback_cancel.is_set() or self.sensors.is_killed(SensorKind.SPEAKER):
                     interrupted = True
                     break
+            if (
+                sink is not None
+                and not interrupted
+                and not sink.drain(rate, self._should_stop_playback)
+            ):
+                interrupted = True
         finally:
             self._echo.mark_playback_stopped()
             with self._lock:
                 speaker_handle_id = self._speaker_handle_id
                 self._speaker_handle_id = None
+                self._playback_sink = None
                 if self.sensors.is_killed(SensorKind.SPEAKER):
                     self._state = VoiceState.KILLED
                 elif self._state is VoiceState.SPEAKING:
@@ -2260,6 +2504,7 @@ class LocalVoiceSession:
         text: str,
         *,
         chunks: AsyncIterator[bytes] | None = None,
+        sample_rate_hz: int | None = None,
         on_chunk: Callable[[bytes], None] | None = None,
         actor: str = "assistant",
     ) -> dict[str, object]:
@@ -2271,11 +2516,17 @@ class LocalVoiceSession:
             if self.sensors.is_killed(SensorKind.SPEAKER):
                 raise SensorKilledError("speaker sensor is killed")
             self._playback_cancel.clear()
+            sink: PlaybackSink | None = None
             if self._speaker_handle_id is None and self._speaker_factory is not None:
-                handle_id, _ = self.sensors.open_sensor(
+                handle_id, speaker_handle = self.sensors.open_sensor(
                     SensorKind.SPEAKER, self._speaker_factory, actor=actor
                 )
                 self._speaker_handle_id = handle_id
+                if isinstance(speaker_handle, _TrackedHandle):
+                    speaker_handle = speaker_handle.handle
+                if _is_playback_sink(speaker_handle):
+                    sink = speaker_handle
+                    self._playback_sink = sink
             self._state = VoiceState.SPEAKING
 
         self._echo.start_playback()
@@ -2283,6 +2534,18 @@ class LocalVoiceSession:
         bytes_sent = 0
         interrupted = False
         try:
+            if chunks is None:
+                if sample_rate_hz is not None:
+                    raise ValueError("sample_rate_hz only applies to caller-supplied chunks")
+                rate = self._playback_rate() if sink is not None else 0
+            elif sample_rate_hz is None:
+                if sink is not None:
+                    raise VoicePrivacyError(
+                        "Caller-supplied chunks need sample_rate_hz for local playback"
+                    )
+                rate = 0
+            else:
+                rate = _require_positive_int(sample_rate_hz, "sample_rate_hz")
             if chunks is not None:
                 async for chunk in chunks:
                     if self._playback_cancel.is_set() or self.sensors.is_killed(SensorKind.SPEAKER):
@@ -2291,6 +2554,8 @@ class LocalVoiceSession:
                     self._echo.push_reference(chunk)
                     if on_chunk is not None:
                         on_chunk(chunk)
+                    if sink is not None:
+                        sink.write(chunk)
                     chunks_sent += 1
                     bytes_sent += len(chunk)
                     await asyncio.sleep(0)
@@ -2302,9 +2567,17 @@ class LocalVoiceSession:
                     self._echo.push_reference(chunk)
                     if on_chunk is not None:
                         on_chunk(chunk)
+                    if sink is not None:
+                        sink.write(chunk)
                     chunks_sent += 1
                     bytes_sent += len(chunk)
                     await asyncio.sleep(0)
+            if (
+                sink is not None
+                and not interrupted
+                and not await asyncio.to_thread(sink.drain, rate, self._should_stop_playback)
+            ):
+                interrupted = True
         except asyncio.CancelledError:
             self._playback_cancel.set()
             try:
@@ -2317,6 +2590,7 @@ class LocalVoiceSession:
             with self._lock:
                 speaker_handle_id = self._speaker_handle_id
                 self._speaker_handle_id = None
+                self._playback_sink = None
                 if self.sensors.is_killed(SensorKind.SPEAKER):
                     self._state = VoiceState.KILLED
                 elif self._state is VoiceState.SPEAKING:
