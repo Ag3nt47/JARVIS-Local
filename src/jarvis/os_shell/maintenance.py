@@ -35,6 +35,10 @@ class MaintenanceCancelled(MaintenanceError):
     """Raised when a maintenance preview, apply, or workspace action is cancelled."""
 
 
+class _QuarantineUnlinkError(MaintenanceError):
+    """Raised when rollback copied and verified the target, but unlinking quarantine failed."""
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -143,6 +147,25 @@ def _matches_pattern(relative_posix: str, filename: str, patterns: tuple[str, ..
     return False
 
 
+def _copy_verified_with_fsync(source: Path, destination: Path, *, label: str) -> None:
+    expected_hash = _sha256_file(source)
+    created = False
+    try:
+        with source.open("rb") as src, destination.open("xb") as dst:
+            created = True
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        shutil.copystat(source, destination)
+    except Exception:
+        if created:
+            destination.unlink(missing_ok=True)
+        raise
+    if _sha256_file(destination) != expected_hash:
+        destination.unlink(missing_ok=True)
+        raise MaintenanceError(f"{label} verification failed for {destination.name}")
+
+
 def _move_to_quarantine(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -153,14 +176,12 @@ def _move_to_quarantine(source: Path, destination: Path) -> None:
         os.replace(source, destination)
     except OSError:
         # Cross-device fallback: copy with metadata, fsync, verify digest, then unlink source.
-        expected_hash = _sha256_file(source)
-        shutil.copy2(source, destination)
-        with destination.open("rb") as handle:
-            os.fsync(handle.fileno())
-        if _sha256_file(destination) != expected_hash:
+        _copy_verified_with_fsync(source, destination, label="Quarantine copy")
+        try:
+            source.unlink()
+        except Exception:
             destination.unlink(missing_ok=True)
-            raise MaintenanceError(f"Quarantine copy verification failed for {source.name}")
-        source.unlink()
+            raise
 
 
 def _restore_from_quarantine(quarantine_path: Path, original_path: Path) -> None:
@@ -168,14 +189,13 @@ def _restore_from_quarantine(quarantine_path: Path, original_path: Path) -> None
     try:
         os.replace(quarantine_path, original_path)
     except OSError:
-        expected_hash = _sha256_file(quarantine_path)
-        shutil.copy2(quarantine_path, original_path)
-        with original_path.open("rb") as handle:
-            os.fsync(handle.fileno())
-        if _sha256_file(original_path) != expected_hash:
-            original_path.unlink(missing_ok=True)
-            raise MaintenanceError(f"Rollback verification failed for {original_path.name}")
-        quarantine_path.unlink()
+        _copy_verified_with_fsync(quarantine_path, original_path, label="Rollback")
+        try:
+            quarantine_path.unlink()
+        except OSError as exc:
+            raise _QuarantineUnlinkError(
+                f"Restored {original_path.name} but failed to remove quarantine copy: {exc}"
+            ) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +268,7 @@ class CleanupBatch:
     applied_at: datetime
     rolled_back_at: datetime | None = None
     restored_paths: set[str] = field(default_factory=set)
+    pending_quarantine_unlink: set[str] = field(default_factory=set)
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -574,6 +595,7 @@ class MaintenanceService:
         *,
         matching_root: Path,
         restored_paths: set[str] | None = None,
+        pending_quarantine_unlink: set[str] | None = None,
     ) -> tuple[int, list[str]]:
         restored = 0
         errors: list[str] = []
@@ -585,6 +607,30 @@ class MaintenanceService:
                     raise MaintenanceError(
                         f"Original parent directory became a symlink: {item.relative_path}"
                     )
+                if (
+                    pending_quarantine_unlink is not None
+                    and item.relative_path in pending_quarantine_unlink
+                ):
+                    if item.original_path.is_symlink():
+                        raise MaintenanceError(
+                            f"Original target became a symlink: {item.relative_path}"
+                        )
+                    if item.original_path.exists():
+                        if (
+                            not item.original_path.is_file()
+                            or _sha256_file(item.original_path) != item.sha256
+                        ):
+                            raise MaintenanceError(
+                                f"Original target already exists; refusing overwrite: "
+                                f"{item.relative_path}"
+                            )
+                        item.quarantine_path.unlink(missing_ok=True)
+                        pending_quarantine_unlink.discard(item.relative_path)
+                        if restored_paths is not None:
+                            restored_paths.add(item.relative_path)
+                        restored += 1
+                        continue
+                    pending_quarantine_unlink.discard(item.relative_path)
                 if item.original_path.exists() or item.original_path.is_symlink():
                     raise MaintenanceError(
                         f"Original target already exists; refusing overwrite: {item.relative_path}"
@@ -597,7 +643,12 @@ class MaintenanceService:
                     raise MaintenanceError(
                         f"Quarantined file digest mismatch for {item.relative_path}"
                     )
-                _restore_from_quarantine(item.quarantine_path, item.original_path)
+                try:
+                    _restore_from_quarantine(item.quarantine_path, item.original_path)
+                except _QuarantineUnlinkError:
+                    if pending_quarantine_unlink is not None:
+                        pending_quarantine_unlink.add(item.relative_path)
+                    raise
                 if restored_paths is not None:
                     restored_paths.add(item.relative_path)
                 restored += 1
@@ -631,10 +682,12 @@ class MaintenanceService:
 
         def rollback_partial(reason: str) -> tuple[int, list[str]]:
             restored_paths: set[str] = set()
+            pending_quarantine_unlink: set[str] = set()
             restored, errors = self._rollback_items(
                 moved,
                 matching_root=plan.matching_root,
                 restored_paths=restored_paths,
+                pending_quarantine_unlink=pending_quarantine_unlink,
             )
             if not errors:
                 shutil.rmtree(quarantine_dir, ignore_errors=True)
@@ -653,6 +706,7 @@ class MaintenanceService:
                     applied_at=now,
                     rolled_back_at=now,
                     restored_paths=restored_paths,
+                    pending_quarantine_unlink=pending_quarantine_unlink,
                 )
                 with self._lock:
                     self._applied_plans.add(plan.plan_id)
@@ -782,6 +836,7 @@ class MaintenanceService:
             batch.items,
             matching_root=batch.matching_root,
             restored_paths=batch.restored_paths,
+            pending_quarantine_unlink=batch.pending_quarantine_unlink,
         )
         with self._lock:
             batch.rolled_back_at = self._clock()

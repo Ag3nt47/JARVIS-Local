@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -370,4 +372,161 @@ def test_workspace_open_and_close_enforce_roots_approval_and_audit(
     actions = [entry["action"] for entry in audit.list(limit=10)]
     assert "os_shell.workspace_opened" in actions
     assert "os_shell.workspace_closed" in actions
+    assert audit.verify()["valid"] is True
+
+
+def test_cleanup_cross_volume_fallback_fsyncs_writable_handle_for_apply_and_rollback(
+    settings, database, audit
+) -> None:
+    workspace = settings.allowed_roots[0]
+    target = workspace / "cross-vol.tmp"
+    payload = b"cross-volume-payload"
+    target.write_bytes(payload)
+
+    _boundary, service = _make_maintenance(settings, database, audit)
+    plan = service.preview_cleanup(workspace, patterns=("*.tmp",))
+    request = service.request_cleanup_apply(plan.plan_id, actor="assistant")
+
+    from jarvis.os_shell import maintenance as maintenance_module
+
+    real_open = Path.open
+    real_fsync = maintenance_module.os.fsync
+    fd_modes: dict[int, str] = {}
+    fsync_writable: list[bool] = []
+
+    def tracking_open(self: Path, mode: str = "r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        fd_modes[handle.fileno()] = mode
+        return handle
+
+    def tracking_fsync(fd: int) -> None:
+        mode = fd_modes.get(fd, "")
+        fsync_writable.append(any(flag in mode for flag in ("w", "x", "a", "+")))
+        real_fsync(fd)
+
+    with (
+        patch.object(
+            maintenance_module.os,
+            "replace",
+            side_effect=OSError(errno.EXDEV, "Cross-device link"),
+        ),
+        patch.object(Path, "open", tracking_open),
+        patch.object(maintenance_module.os, "fsync", side_effect=tracking_fsync),
+    ):
+        batch = service.apply_cleanup_approval(
+            request["approval"]["id"],
+            actor="human",
+            confirmation_channel="hud",
+        )
+        assert not target.exists()
+        recovered = service.rollback_cleanup(batch.batch_id, actor="human", reason="undo")
+
+    assert recovered["status"] == "rolled_back"
+    assert target.read_bytes() == payload
+    assert fsync_writable == [True, True]
+    assert not batch.quarantine_dir.exists()
+    assert audit.verify()["valid"] is True
+
+
+def test_cleanup_rollback_retries_after_quarantine_unlink_failure_without_overwriting(
+    settings, database, audit
+) -> None:
+    workspace = settings.allowed_roots[0]
+    target = workspace / "retry-unlink.tmp"
+    payload = b"quarantine-unlink-retry"
+    target.write_bytes(payload)
+
+    _boundary, service = _make_maintenance(settings, database, audit)
+    plan = service.preview_cleanup(workspace, patterns=("*.tmp",))
+    request = service.request_cleanup_apply(plan.plan_id)
+    batch = service.apply_cleanup_approval(
+        request["approval"]["id"],
+        actor="human",
+        confirmation_channel="hud",
+    )
+    quarantine_file = batch.items[0].quarantine_path
+
+    from jarvis.os_shell import maintenance as maintenance_module
+
+    real_unlink = Path.unlink
+    unlink_attempts = 0
+
+    def fail_quarantine_unlink_once(self: Path, *args, **kwargs) -> None:
+        nonlocal unlink_attempts
+        if self == quarantine_file and unlink_attempts == 0:
+            unlink_attempts += 1
+            raise PermissionError("Simulated transient quarantine sharing violation")
+        return real_unlink(self, *args, **kwargs)
+
+    with (
+        patch.object(
+            maintenance_module.os,
+            "replace",
+            side_effect=OSError(errno.EXDEV, "Cross-device link"),
+        ),
+        patch.object(Path, "unlink", fail_quarantine_unlink_once),
+        pytest.raises(MaintenanceError, match="failed to remove quarantine copy"),
+    ):
+        service.rollback_cleanup(batch.batch_id, actor="human")
+
+    assert unlink_attempts == 1
+    assert batch.status == "rollback_partial"
+    assert target.read_bytes() == payload
+    assert quarantine_file.is_file()
+
+    # When destination holds the verified restored content, retry removes quarantine without overwrite.
+    recovered = service.rollback_cleanup(batch.batch_id, actor="human", reason="retry_clean")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["restored_count"] == 1
+    assert recovered["total_restored_count"] == 1
+    assert target.read_bytes() == payload
+    assert not batch.quarantine_dir.exists()
+
+    # If the destination diverges while rollback_partial, retry must refuse overwrite.
+    target.write_bytes(payload)
+    plan_div = service.preview_cleanup(workspace, patterns=("*.tmp",))
+    req_div = service.request_cleanup_apply(plan_div.plan_id)
+    batch_div = service.apply_cleanup_approval(
+        req_div["approval"]["id"],
+        actor="human",
+        confirmation_channel="hud",
+    )
+    quarantine_div = batch_div.items[0].quarantine_path
+    unlink_div = 0
+
+    def fail_div_once(self: Path, *args, **kwargs) -> None:
+        nonlocal unlink_div
+        if self == quarantine_div and unlink_div == 0:
+            unlink_div += 1
+            raise PermissionError("Simulated transient quarantine sharing violation")
+        return real_unlink(self, *args, **kwargs)
+
+    with (
+        patch.object(
+            maintenance_module.os,
+            "replace",
+            side_effect=OSError(errno.EXDEV, "Cross-device link"),
+        ),
+        patch.object(Path, "unlink", fail_div_once),
+        pytest.raises(MaintenanceError, match="failed to remove quarantine copy"),
+    ):
+        service.rollback_cleanup(batch_div.batch_id, actor="human")
+
+    target.write_bytes(b"externally-modified")
+    with pytest.raises(MaintenanceError, match="refusing overwrite"):
+        service.rollback_cleanup(batch_div.batch_id, actor="human", reason="retry_blocked")
+    assert target.read_bytes() == b"externally-modified"
+    assert quarantine_div.is_file()
+
+    # An externally occupied destination with identical bytes is still refused when not pending.
+    plan2 = service.preview_cleanup(workspace, patterns=("*.tmp",))
+    req2 = service.request_cleanup_apply(plan2.plan_id)
+    batch2 = service.apply_cleanup_approval(
+        req2["approval"]["id"],
+        actor="human",
+        confirmation_channel="hud",
+    )
+    target.write_bytes(payload)
+    with pytest.raises(MaintenanceError, match="refusing overwrite"):
+        service.rollback_cleanup(batch2.batch_id, actor="human")
     assert audit.verify()["valid"] is True
