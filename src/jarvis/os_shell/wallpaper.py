@@ -3,6 +3,9 @@
 The belt is off by default. mpv is never required: when it is missing, fails to
 start, or keeps exiting, the belt falls back to a still image. Fullscreen games,
 video, and presentations stop playback through the fail-closed FullscreenGate.
+The mpv flags limit what mpv does; they are not process isolation. The belt
+keeps its handle on mpv until exit is confirmed and never starts a second copy
+while an earlier one may still be running.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ class BeltMode(str, Enum):
     STILL = "still"
     PAUSED = "paused"
     NONE = "none"
+    BLOCKED = "blocked"
 
 
 class Player(Protocol):
@@ -52,6 +56,13 @@ def _popen(arguments: list[str]) -> Player:
         stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def _exited(player: Player) -> bool:
+    try:
+        return player.poll() is not None
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +103,7 @@ class WallpaperBelt:
         self._which = which
         self._window_id = window_id
         self._player: Player | None = None
+        self._stop_failed = False
         self._restarts = 0
         self._status = BeltStatus(BeltMode.OFF, "Wallpaper belt is off")
 
@@ -102,6 +114,9 @@ class WallpaperBelt:
     def _set(self, mode: BeltMode, reason: str, image: Path | None = None) -> BeltStatus:
         self._status = BeltStatus(mode, reason, image)
         return self._status
+
+    def _blocked(self) -> BeltStatus:
+        return self._set(BeltMode.BLOCKED, "mpv did not exit when asked; not starting another copy")
 
     def _mpv(self) -> str | None:
         configured = self._config.mpv_path
@@ -135,22 +150,32 @@ class WallpaperBelt:
         arguments.extend(str(clip.resolve()) for clip in clips)
         return arguments
 
-    def _stop_player(self) -> None:
-        player, self._player = self._player, None
-        if player is None or player.poll() is not None:
-            return
-        player.terminate()
-        try:
-            player.wait(timeout=STOP_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            player.kill()
+    def _stop_player(self) -> bool:
+        """Stop mpv. Return True only once no player can still be running."""
+        player = self._player
+        if player is None:
+            self._stop_failed = False
+            return True
+        if not _exited(player):
             try:
+                player.terminate()
                 player.wait(timeout=STOP_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    player.kill()
+                    player.wait(timeout=STOP_TIMEOUT_SECONDS)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        if not _exited(player):
+            self._stop_failed = True
+            return False
+        self._player = None
+        self._stop_failed = False
+        return True
 
     def _still(self, reason: str) -> BeltStatus:
-        self._stop_player()
+        if not self._stop_player():
+            return self._blocked()
         image = self._config.still_image
         if image is not None and image.suffix.lower() in IMAGE_SUFFIXES and image.is_file():
             return self._set(BeltMode.STILL, reason, image)
@@ -161,20 +186,24 @@ class WallpaperBelt:
         self._restarts = 0
 
     def stop(self) -> BeltStatus:
-        self._stop_player()
+        if not self._stop_player():
+            return self._blocked()
         return self._set(BeltMode.OFF, "Wallpaper belt stopped")
 
     def tick(self) -> BeltStatus:
+        if self._stop_failed and not self._stop_player():
+            return self._blocked()
         if not self._config.enabled:
-            self._stop_player()
+            if not self._stop_player():
+                return self._blocked()
             return self._set(BeltMode.OFF, "Wallpaper belt is off")
         decision = self._gate.sample()
         if decision.paused:
-            self._stop_player()
+            if not self._stop_player():
+                return self._blocked()
             return self._set(BeltMode.PAUSED, decision.reason)
         if self._player is not None:
-            code = self._player.poll()
-            if code is None:
+            if not _exited(self._player):
                 return self._status
             self._player = None
             self._restarts += 1
