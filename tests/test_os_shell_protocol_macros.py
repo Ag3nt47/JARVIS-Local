@@ -442,3 +442,88 @@ def test_macro_failed_cleanup_keeps_partial_batch_recoverable(
     assert recovered["rollback_errors"] == []
     assert {p.name: p.read_bytes() for p in project_dir.iterdir()} == originals
     assert audit.verify()["valid"] is True
+
+
+def test_macro_cancelled_cleanup_keeps_partial_batch_recoverable(
+    settings, database, audit, monkeypatch
+) -> None:
+    import json
+
+    import jarvis.os_shell.maintenance as maintenance_module
+
+    workspace = settings.allowed_roots[0]
+    project_dir = workspace / "cancel-partial-repo"
+    project_dir.mkdir()
+    (project_dir / "a.tmp").write_bytes(b"original-a")
+    (project_dir / "b.tmp").write_bytes(b"original-b")
+    originals = {p.name: p.read_bytes() for p in project_dir.iterdir()}
+
+    boundary, maintenance, _workspaces, handlers, rollbacks, _opened, _closed = _setup_stack(
+        settings, database, audit
+    )
+    engine = ProtocolMacroEngine(boundary, audit, handlers=handlers, rollback_handlers=rollbacks)
+    plan = maintenance.preview_cleanup(project_dir, patterns=("*.tmp",))
+    macro = ProtocolMacro(
+        macro_id="cancel-partial-macro",
+        name="Cancelled partial cleanup",
+        steps=(
+            MacroStep(
+                step_id="clean",
+                action="cleanup.apply",
+                arguments={"plan_id": plan.plan_id, "plan_sha256": plan.plan_sha256},
+                reversible=True,
+            ),
+        ),
+    )
+
+    cancel = threading.Event()
+    real_move = maintenance_module._move_to_quarantine
+    moved_sources = []
+
+    def move_then_cancel(source, destination):
+        real_move(source, destination)
+        moved_sources.append(source)
+        if len(moved_sources) == 1:
+            # Block the original path, then cancel so the partial rollback cannot restore it.
+            source.write_bytes(b"blocker")
+            cancel.set()
+
+    actions = []
+    real_append = audit.append
+
+    def recording_append(actor, action, *args, **kwargs):
+        actions.append(action)
+        return real_append(actor, action, *args, **kwargs)
+
+    monkeypatch.setattr(maintenance_module, "_move_to_quarantine", move_then_cancel)
+    monkeypatch.setattr(audit, "append", recording_append)
+
+    run = engine.prepare_run(macro, actor="assistant")
+    with pytest.raises(MacroCancelled) as caught:
+        engine.execute_run(
+            run.run_id, actor="human", confirmation_channel="hud", cancel_event=cancel
+        )
+
+    assert caught.value.evidence["status"] == "rollback_partial", actions
+    assert len(moved_sources) == 1
+    state = engine.get_run(run.run_id)
+    assert state is not None and state.status == "rollback_partial"
+    assert [record.step_id for record in state.completed_steps] == ["clean"]
+    record = state.completed_steps[0]
+    assert record.reversible is True
+    assert record.result["partial"] is True
+    assert record.result["batch_id"] in json.dumps(caught.value.evidence, default=str)
+    aborted = [
+        a for a in actions if a.startswith("os_shell.cleanup_") and ("abort" in a or "cancel" in a)
+    ]
+    assert len(aborted) == 1, actions
+    blocked = moved_sources[0]
+    assert blocked.read_bytes() == b"blocker"
+
+    monkeypatch.undo()
+    blocked.unlink()
+    recovered = engine.rollback_run(run.run_id, actor="human", reason="retry_undo")
+    assert recovered["status"] == "rolled_back"
+    assert recovered["rollback_errors"] == []
+    assert {p.name: p.read_bytes() for p in project_dir.iterdir()} == originals
+    assert audit.verify()["valid"] is True
