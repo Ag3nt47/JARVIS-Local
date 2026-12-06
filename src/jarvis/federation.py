@@ -261,6 +261,30 @@ class SignedRequestEnvelope:
         return {**self.unsigned_mapping(), "signature": self.signature}
 
 
+def _unsigned_envelope(
+    *,
+    peer_id: str,
+    key_id: str,
+    method: str,
+    path_query: str,
+    timestamp: int,
+    nonce: str,
+    request_id: str,
+    raw_body: bytes,
+) -> SignedRequestEnvelope:
+    return SignedRequestEnvelope(
+        peer_id=peer_id,
+        key_id=key_id,
+        method=method.upper(),
+        path_query=path_query,
+        timestamp=timestamp,
+        nonce=nonce,
+        request_id=request_id,
+        body_sha256=sha256_body(raw_body),
+        signature=_b64url_encode(b"\x00" * 64),
+    )
+
+
 def sign_request(
     private_key: Any,
     *,
@@ -278,19 +302,49 @@ def sign_request(
     require_cryptography()
     if not isinstance(private_key, Ed25519PrivateKey):
         raise TypeError("private_key must be an Ed25519PrivateKey")
-    placeholder = _b64url_encode(b"\x00" * 64)
-    envelope = SignedRequestEnvelope(
+    envelope = _unsigned_envelope(
         peer_id=peer_id,
         key_id=key_id,
-        method=method.upper(),
+        method=method,
         path_query=path_query,
         timestamp=timestamp,
         nonce=nonce,
         request_id=request_id,
-        body_sha256=sha256_body(raw_body),
-        signature=placeholder,
+        raw_body=raw_body,
     )
     return replace(envelope, signature=_b64url_encode(private_key.sign(envelope.canonical_bytes())))
+
+
+def sign_request_with_signer(
+    signer: Callable[[bytes], bytes],
+    *,
+    peer_id: str,
+    key_id: str,
+    method: str,
+    path_query: str,
+    timestamp: int,
+    nonce: str,
+    request_id: str,
+    raw_body: bytes,
+) -> SignedRequestEnvelope:
+    """Sign through opaque custody without requesting private key material."""
+
+    if not callable(signer):
+        raise TypeError("signer must be callable")
+    envelope = _unsigned_envelope(
+        peer_id=peer_id,
+        key_id=key_id,
+        method=method,
+        path_query=path_query,
+        timestamp=timestamp,
+        nonce=nonce,
+        request_id=request_id,
+        raw_body=raw_body,
+    )
+    signature = signer(envelope.canonical_bytes())
+    if not isinstance(signature, bytes) or len(signature) != 64:
+        raise ValueError("signer must return one raw Ed25519 signature")
+    return replace(envelope, signature=_b64url_encode(signature))
 
 
 CAPABILITY_SCOPES = frozenset(
@@ -977,5 +1031,6 @@ __all__ = [
     "require_cryptography",
     "sha256_body",
     "sign_request",
+    "sign_request_with_signer",
     "verify_capability_request",
 ]

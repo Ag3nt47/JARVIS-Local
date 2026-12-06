@@ -24,7 +24,12 @@ from typing import Any
 
 import httpx
 
-from ..federation import FederationError, parse_capability, sign_request
+from ..federation import (
+    FederationError,
+    parse_capability,
+    sign_request,
+    sign_request_with_signer,
+)
 from .generation_options import GenerationOptions
 from .ollama import OllamaError, OllamaUnavailable
 
@@ -89,12 +94,12 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 class FederatedProvider:
-    """Borrow an owner-managed signing key and consult current enrollment.
+    """Borrow an owner-managed signing source and consult current enrollment.
 
-    authorize(peer_id, origin) must return exactly True only while this endpoint
-    remains enrolled and permitted for compute.chat. It must also account for
-    local signing-key revocation. The receiving service independently verifies
-    the signature, scope and its current key allowlist.
+    authorize(peer_id, origin, model) must return exactly True only while this
+    endpoint remains enrolled and permitted for compute.chat on model. It must
+    also account for local signing-key revocation. The receiving service
+    independently verifies the signature, scope and its current key allowlist.
 
     Loopback HTTP is for an explicitly managed local endpoint or secure tunnel.
     This class does not establish or authenticate a tunnel.
@@ -108,14 +113,19 @@ class FederatedProvider:
         peer_id: str,
         local_peer_id: str,
         key_id: str,
-        private_key: Any,
-        authorize: Callable[[str, str], bool],
+        private_key: Any = None,
+        authorize: Callable[[str, str, str], bool],
+        signer: Callable[[bytes], bytes] | None = None,
         timeout_seconds: float = 120,
         max_tokens: int = 1024,
         temperature: float = 0.2,
         ssl_context: ssl.SSLContext | None = None,
         allow_loopback_http: bool = False,
     ) -> None:
+        if (private_key is None) == (signer is None):
+            raise ValueError("Exactly one signing source is required")
+        if signer is not None and not callable(signer):
+            raise TypeError("signer must be callable")
         self.origin = _endpoint(base_url, allow_loopback_http)
         for identifier in (peer_id, local_peer_id, key_id):
             if (
@@ -141,6 +151,7 @@ class FederatedProvider:
         self._local_peer_id = local_peer_id
         self._key_id = key_id
         self._private_key = private_key
+        self._signer = signer
         self._authorize = authorize
         self._max_tokens = max_tokens
         self._temperature = temperature
@@ -154,10 +165,10 @@ class FederatedProvider:
             trust_env=False,
         )
 
-    def _require_authorized(self) -> None:
+    def _require_authorized(self, model: str) -> None:
         try:
             _check_tls(self._tls)
-            permitted = self._authorize(self.peer_id, self.origin)
+            permitted = self._authorize(self.peer_id, self.origin, model)
         except Exception as exc:
             raise OllamaError("Peer enrollment check failed") from exc
         if permitted is not True:
@@ -242,13 +253,15 @@ class FederatedProvider:
     ) -> dict[str, Any]:
         if tools is not None and tools != [] and tools != ():
             raise OllamaError("Federated compute.chat does not support tools")
-        self._require_authorized()
         selected = self.model if model is None else model
         raw = self._body(messages, selected, options=options)
+        self._require_authorized(selected)
         request_id = uuid.uuid4().hex
         try:
-            envelope = sign_request(
-                self._private_key,
+            signing_fn = sign_request if self._signer is None else sign_request_with_signer
+            signing_source = self._private_key if self._signer is None else self._signer
+            envelope = signing_fn(
+                signing_source,
                 peer_id=self._local_peer_id,
                 key_id=self._key_id,
                 method="POST",
@@ -258,7 +271,7 @@ class FederatedProvider:
                 request_id=request_id,
                 raw_body=raw,
             )
-        except (FederationError, ValueError, TypeError) as exc:
+        except Exception as exc:
             raise OllamaError("Federated request signing failed") from exc
         headers = {
             _HEADER: json.dumps(envelope.to_mapping(), separators=(",", ":")),
@@ -267,12 +280,12 @@ class FederatedProvider:
         }
         if len(headers[_HEADER].encode("utf-8")) > _MAX_ENVELOPE_BYTES:
             raise OllamaError("Federated request envelope exceeds size limit")
-        self._require_authorized()
+        self._require_authorized(selected)
         received_response = False
         try:
             async with self._client.stream("POST", _PATH, content=raw, headers=headers) as response:
                 received_response = True
-                self._require_authorized()
+                self._require_authorized(selected)
                 if response.status_code != 200:
                     raise OllamaError(f"Federated request rejected: HTTP {response.status_code}")
                 media_type = (
@@ -282,22 +295,22 @@ class FederatedProvider:
                     raise OllamaError("Federated response must be JSON")
                 chunks = bytearray()
                 async for chunk in response.aiter_bytes(chunk_size=65536):
-                    self._require_authorized()
+                    self._require_authorized(selected)
                     if len(chunks) + len(chunk) > _MAX_RESPONSE_BYTES:
                         raise OllamaError("Federated response exceeds size limit")
                     chunks.extend(chunk)
                 result = self._response(bytes(chunks), request_id, selected)
-            self._require_authorized()
+            self._require_authorized(selected)
             return result
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             if received_response:
-                self._require_authorized()
+                self._require_authorized(selected)
                 raise OllamaError(
                     "Federated response connection failed; request outcome is unknown"
                 ) from exc
             if _tls_failure(exc):
                 raise OllamaError("Federated TLS authentication failed") from exc
-            self._require_authorized()
+            self._require_authorized(selected)
             raise OllamaUnavailable("Federated connection unavailable") from exc
         except httpx.HTTPError as exc:
             # No retry after an ambiguous dispatch, HTTP rejection or bad reply.
@@ -309,8 +322,9 @@ class FederatedProvider:
         *,
         model: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        result = await self.chat(messages, model=model)
-        self._require_authorized()
+        selected = self.model if model is None else model
+        result = await self.chat(messages, model=selected)
+        self._require_authorized(selected)
         yield {
             "model": result["model"],
             "content": result["message"]["content"],

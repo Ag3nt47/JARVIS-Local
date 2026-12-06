@@ -12,6 +12,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from jarvis import federation as enrolled_signing
 from jarvis.api import create_app
 from jarvis.config import Settings
 from jarvis.federation import (
@@ -62,21 +63,22 @@ def identity():
     replay.close()
 
 
-def authorize(identity, peer_id, origin):
+def authorize(identity, peer_id, origin, model):
     state = identity[2]
-    state["checked"].append((peer_id, origin))
+    state["checked"].append((peer_id, origin, model))
     return state["authorized"]
 
 
-async def provider_for(identity, handler):
+async def provider_for(identity, handler, *, signer=None):
     provider = FederatedProvider(
         ORIGIN,
         MODEL,
         peer_id="peer",
         local_peer_id="client",
         key_id="key1",
-        private_key=identity[0],
-        authorize=lambda peer, origin: authorize(identity, peer, origin),
+        private_key=identity[0] if signer is None else None,
+        authorize=lambda peer, origin, model: authorize(identity, peer, origin, model),
+        signer=signer,
     )
     await provider._client.aclose()
     provider._client = httpx.AsyncClient(
@@ -130,7 +132,7 @@ def test_signed_chat_and_fresh_request_identity(identity):
             assert seen[0][1]["payload"]["messages"] == MESSAGES
             assert seen[0][1]["payload"]["max_tokens"] == 1024
             assert seen[0][1]["payload"]["temperature"] == 0.2
-            assert all(entry == ("peer", ORIGIN) for entry in identity[2]["checked"])
+            assert all(entry == ("peer", ORIGIN, MODEL) for entry in identity[2]["checked"])
         finally:
             await provider.close()
 
@@ -621,8 +623,10 @@ async def test_signed_router_against_real_federation_endpoint(
             peer_id="windows.node",
             local_peer_id="macbook.peer",
             key_id="macbook.primary",
-            authorize=lambda peer, origin: peer == "windows.node" and origin == endpoint,
-            **{"private" + "_key": signing_key},
+            authorize=lambda peer, origin, model: (
+                peer == "windows.node" and origin == endpoint and model == MODEL
+            ),
+            signer=signing_key.sign,
         )
         await provider._client.aclose()
         provider._client = httpx.AsyncClient(
@@ -711,6 +715,155 @@ def test_oversized_signed_header_is_rejected_before_dispatch(identity, monkeypat
                 await router_for(provider, local).chat(MESSAGES)
             assert not isinstance(caught.value, OllamaUnavailable)
             assert local.calls == 0
+        finally:
+            await provider.close()
+
+    asyncio.run(exercise())
+
+
+def test_enrolled_signer_matches_raw_envelope(identity):
+    fields = {
+        "peer_id": "client",
+        "key_id": "key1",
+        "method": "POST",
+        "path_query": "/api/federation",
+        "timestamp": 1700000000,
+        "nonce": "n" * 32,
+        "request_id": "a" * 32,
+        "raw_body": b"{}",
+    }
+    recorded = []
+
+    class OpaqueSigner:
+        def __bool__(self):
+            return False
+
+        def __call__(self, payload):
+            recorded.append(payload)
+            return identity[0].sign(payload)
+
+    signer = OpaqueSigner()
+    expected = enrolled_signing.sign_request(identity[0], **fields)
+    actual = enrolled_signing.sign_request_with_signer(signer, **fields)
+    assert actual.to_mapping() == expected.to_mapping()
+    assert recorded == [expected.canonical_bytes()]
+    with pytest.raises(TypeError):
+        enrolled_signing.sign_request(signer, **fields)
+
+
+def test_enrolled_provider_rejects_invalid_signing_source(identity):
+    with pytest.raises(ValueError, match="Exactly one signing source"):
+        FederatedProvider(
+            ORIGIN,
+            MODEL,
+            peer_id="peer",
+            local_peer_id="client",
+            key_id="key1",
+            authorize=lambda *_: True,
+        )
+    with pytest.raises(ValueError, match="Exactly one signing source"):
+        FederatedProvider(
+            ORIGIN,
+            MODEL,
+            peer_id="peer",
+            local_peer_id="client",
+            key_id="key1",
+            private_key=identity[0],
+            signer=identity[0].sign,
+            authorize=lambda *_: True,
+        )
+    with pytest.raises(TypeError, match="callable"):
+        FederatedProvider(
+            ORIGIN,
+            MODEL,
+            peer_id="peer",
+            local_peer_id="client",
+            key_id="key1",
+            signer="not-callable",
+            authorize=lambda *_: True,
+        )
+
+
+@pytest.mark.parametrize("requested_model", [None, "override:latest"])
+@pytest.mark.parametrize("failure", ["denied", "revoked", "short", "long", "mutable", "exception"])
+def test_enrolled_signing_failures_prevent_dispatch(identity, requested_model, failure):
+    signed = []
+    dispatched = []
+
+    def signer(payload):
+        signed.append(payload)
+        if failure == "exception":
+            raise RuntimeError("Custody unavailable")
+        if failure == "revoked":
+            identity[2]["authorized"] = False
+        if failure == "short":
+            return b"x" * 63
+        if failure == "long":
+            return b"x" * 65
+        if failure == "mutable":
+            return bytearray(64)
+        return identity[0].sign(payload)
+
+    async def exercise():
+        def handler(request):
+            dispatched.append(request)
+            return httpx.Response(200, json={})
+
+        provider = await provider_for(identity, handler, signer=signer)
+        if failure == "denied":
+            identity[2]["authorized"] = False
+        expected = (
+            "not currently authorized"
+            if failure in {"denied", "revoked"}
+            else "request signing failed"
+        )
+        try:
+            with pytest.raises(OllamaError, match=expected):
+                await provider.chat(
+                    [{"role": "user", "content": "hello"}],
+                    model=requested_model,
+                )
+        finally:
+            await provider.close()
+
+    asyncio.run(exercise())
+    selected = MODEL if requested_model is None else requested_model
+    assert identity[2]["checked"]
+    assert all(item == ("peer", ORIGIN, selected) for item in identity[2]["checked"])
+    assert len(signed) == (0 if failure == "denied" else 1)
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("requested_model", [None, "override:latest"])
+def test_enrolled_buffered_stream_checks_model_before_delivery(identity, requested_model):
+    selected = MODEL if requested_model is None else requested_model
+
+    async def exercise():
+        def unexpected_dispatch(request):
+            raise AssertionError("Buffered delivery must not dispatch")
+
+        provider = await provider_for(identity, unexpected_dispatch)
+
+        async def completed_then_revoked(messages, *, model=None):
+            assert model == selected
+            identity[2]["authorized"] = False
+            return {
+                "model": selected,
+                "message": {"content": "completed"},
+                "done_reason": "stop",
+            }
+
+        provider.chat = completed_then_revoked
+        delivered = []
+        try:
+            with pytest.raises(OllamaError, match="not currently authorized"):
+                async for fragment in provider.stream_chat(
+                    [{"role": "user", "content": "hello"}],
+                    model=requested_model,
+                ):
+                    delivered.append(fragment)
+            assert delivered == []
+            assert identity[2]["checked"] == [("peer", ORIGIN, selected)]
         finally:
             await provider.close()
 
