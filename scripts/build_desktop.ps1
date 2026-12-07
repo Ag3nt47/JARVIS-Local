@@ -23,6 +23,19 @@ try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw "Desktop packaging completed without producing JARVIS.exe."
     }
+    $internalDirectory = Join-Path $repoRoot "dist\JARVIS\_internal"
+    $distInfoDirectories = @(
+        Get-ChildItem -LiteralPath $internalDirectory -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "jarvis_local-*.dist-info" -or $_.Name -like "jarvis-local-*.dist-info" }
+    )
+    $metadataFiles = @(
+        $distInfoDirectories |
+            ForEach-Object { Join-Path $_.FullName "METADATA" } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    )
+    if ($metadataFiles.Count -eq 0) {
+        throw "Desktop packaging completed without bundling jarvis-local dist-info metadata."
+    }
     Write-Host "Desktop app ready: $executable"
 } finally {
     Pop-Location

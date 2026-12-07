@@ -1,15 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, copy_metadata
 
 webview_datas, webview_binaries, webview_hiddenimports = collect_all("webview")
 pywinauto_datas, pywinauto_binaries, pywinauto_hiddenimports = collect_all("pywinauto")
+jarvis_metadata_datas = copy_metadata("jarvis-local")
 
 a = Analysis(
     ["../src/jarvis/desktop.py"],
     pathex=["../src"],
     binaries=webview_binaries + pywinauto_binaries,
-    datas=webview_datas + pywinauto_datas
+    datas=webview_datas + pywinauto_datas + jarvis_metadata_datas
     + [
         ("../web", "web"),
         ("../config/default.toml", "config"),
